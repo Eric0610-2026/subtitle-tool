@@ -1,25 +1,26 @@
 :root {
     color-scheme: light dark;
-    --bg: light-dark(var(--light-bg, #f3f5f2), var(--dark-bg, #121815));
-    --surface: light-dark(var(--light-surface, #fff), var(--dark-surface, #19211d));
+    --bg: light-dark(var(--light-bg, #f3f5f2), var(--dark-bg, #151618));
+    --surface: light-dark(var(--light-surface, #fff), var(--dark-surface, #1e2024));
     --header: light-dark(var(--light-header, var(--surface)), var(--dark-header, var(--surface)));
-    --soft: light-dark(#edf1ed, var(--dark-soft, #222b26));
-    --ink: light-dark(var(--light-ink, #18231d), var(--dark-ink, #e5eee8));
-    --muted: light-dark(var(--light-muted, #5b6b62), var(--dark-muted, #96a89d));
-    --placeholder: light-dark(var(--light-placeholder, #697970), var(--dark-placeholder, #7f9287));
-    --border: light-dark(var(--light-border, #d9e2da), var(--dark-border, #2b3831));
-    --accent: light-dark(var(--light-accent, #1f7a56), var(--dark-accent, #86d2a4));
+    --soft: light-dark(#edf1ed, var(--dark-soft, #272a30));
+    --ink: light-dark(var(--light-ink, #18231d), var(--dark-ink, #edf0f5));
+    --muted: light-dark(var(--light-muted, #5b6b62), var(--dark-muted, #aeb6c4));
+    --placeholder: light-dark(var(--light-placeholder, #697970), var(--dark-placeholder, #949eaf));
+    --border: light-dark(var(--light-border, #d9e2da), var(--dark-border, #373c45));
+    --accent: light-dark(var(--light-accent, #1f7a56), var(--dark-accent, #8fb6f7));
     --success: light-dark(var(--light-success, var(--accent)), var(--dark-success, var(--accent)));
-    --on-accent: light-dark(#fff, #102018);
-    --tint: light-dark(#e4f1e9, var(--dark-tint, #20382b));
+    --on-accent: light-dark(#fff, #142139);
+    --tint: light-dark(#e4f1e9, var(--dark-tint, #28364b));
     --danger: light-dark(var(--light-danger, #c4373d), var(--dark-danger, #f59b9b));
     --warning: light-dark(#9a6b1e, #e8c46a);
-    --row: light-dark(#f8faf7, #1e2722);
+    --row: light-dark(#f8faf7, #24272c);
     --radius: 8px;
     --radius-sm: 6px;
-    --shadow-sm: 0 1px 3px #101e100d;
+    --shadow-sm: 0 1px 3px light-dark(#101e100d, #0004);
     --radius-lg: 10px;
     --shadow: 0 2px 8px #101e1012;
+    --motion-out: cubic-bezier(.16, 1, .3, 1);
     font: 13.5px/1.5 "Microsoft YaHei UI", "Segoe UI", sans-serif;
     background: var(--bg);
     color: var(--ink);
@@ -110,9 +111,20 @@ section.panel { display: flex; flex-direction: column; min-height: 0; overflow: 
     color: var(--accent); background: var(--tint);
     width: 32px; height: 32px; font-size: 19px; margin-bottom: 2px; border-radius: var(--radius);
 }
-.dropping { outline: 2px dashed var(--accent); outline-offset: -3px; background: var(--tint); transition: background .15s; }
+.dropping { outline: 2px dashed var(--accent); outline-offset: -3px; background: var(--tint); }
+.preview-panel.dropping { transition: background .15s; }
+.queue-panel {
+    outline: 2px dashed transparent;
+    outline-offset: -3px;
+    transition: background-color 150ms var(--motion-out), outline-color 150ms var(--motion-out);
+}
+.queue-panel.dropping { outline-color: var(--accent); }
 .queue, .logs, .record-list { list-style: none; margin: 0; padding: 0; }
-.queue li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 5px 11px; border-bottom: 1px solid var(--border); }
+.queue li {
+    display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center;
+    gap: 8px; padding: 5px 11px; border-bottom: 1px solid var(--border);
+    transition: background-color 120ms var(--motion-out), opacity 120ms var(--motion-out), box-shadow 110ms var(--motion-out);
+}
 .queue li:hover, .queue li:has(input:checked) { background: var(--soft); }
 .queue li.dragged { opacity: .5; }
 .queue li.drop-before { box-shadow: inset 0 2px var(--accent); }
@@ -122,8 +134,13 @@ section.panel { display: flex; flex-direction: column; min-height: 0; overflow: 
 .queue-file .file-title { display: block; }
 .ignored .queue-file strong { text-decoration: line-through; color: var(--muted); }
 .state { font-size: 11.5px; font-weight: 500; color: var(--accent); background: var(--tint); border-radius: var(--radius-sm); padding: 2px 7px; }
-#run-state.complete { color: var(--accent); }
+#run-state.complete { color: var(--accent); animation: run-complete 240ms var(--motion-out); }
 #run-state.error { color: var(--danger); }
+@keyframes run-complete {
+    0% { transform: scale(.96); }
+    60% { transform: scale(1.045); }
+    100% { transform: none; }
+}
 
 table { border-collapse: collapse; width: 100%; table-layout: fixed; font-size: 12px; }
 thead { position: sticky; top: 0; z-index: 1; background: var(--soft); }
@@ -139,9 +156,14 @@ tbody tr:nth-child(even) { background: var(--row); }
 .progress-body { display: grid; grid-template-rows: auto 8px minmax(15px, auto) auto 8px minmax(15px, auto) auto; gap: 3px; padding: 9px 12px; overflow: auto; }
 .progress-label { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
 .progress-label span { color: var(--accent); font-variant-numeric: tabular-nums; font-weight: 500; }
-.progress-body progress { width: 100%; height: 6px; appearance: none; }
-progress::-webkit-progress-bar { border-radius: 4px; background: var(--soft); }
-progress::-webkit-progress-value { border-radius: 4px; background: var(--accent); }
+.progress-track { position: relative; height: 6px; overflow: hidden; border-radius: 4px; background: var(--soft); }
+.progress-track progress { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; }
+.progress-track > span {
+    display: block; height: 100%; border-radius: inherit; background: var(--accent);
+    transform: scaleX(var(--progress, 0)); transform-origin: left;
+    transition: transform 150ms var(--motion-out);
+}
+.progress-instant > span { transition: none; }
 #counter { border-top: 1px solid var(--border); padding-top: 5px; }
 .logs { padding: 3px 10px; }
 .logs li { padding: 4px 0; border-bottom: 1px solid color-mix(in srgb, var(--border), transparent 35%); font-size: 12px; overflow-wrap: anywhere; }
@@ -154,10 +176,24 @@ progress::-webkit-progress-value { border-radius: 4px; background: var(--accent)
 dialog {
     color: var(--ink); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg);
     width: min(620px, calc(100vw - 48px)); max-height: calc(100vh - 48px); padding: 0;
-    box-shadow: 0 12px 40px #101e1020;
+    box-shadow: 0 12px 40px light-dark(#101e1020, #0007);
+    opacity: 0;
+    transform: translateY(8px) scale(.99);
+    transition: opacity 130ms ease-in, transform 130ms ease-in, display 130ms allow-discrete, overlay 130ms allow-discrete;
 }
+dialog[open] { opacity: 1; transform: none; transition-duration: 210ms; transition-timing-function: var(--motion-out); }
 dialog.wide { width: min(800px, calc(100vw - 48px)); }
-dialog::backdrop { background: #101e1060; }
+dialog::backdrop {
+    background: light-dark(#101e1060, #0009);
+    opacity: 0;
+    transition: opacity 130ms ease-in, display 130ms allow-discrete, overlay 130ms allow-discrete;
+}
+dialog[open]::backdrop { opacity: 1; transition-duration: 210ms; transition-timing-function: var(--motion-out); }
+dialog:not([open]), dialog:not([open])::backdrop { pointer-events: none; }
+@starting-style {
+    dialog[open] { opacity: 0; transform: translateY(8px) scale(.99); }
+    dialog[open]::backdrop { opacity: 0; }
+}
 .dialog-head, .dialog-foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 11px 15px; }
 .dialog-head { border-bottom: 1px solid var(--border); }
 .dialog-foot { border-top: 1px solid var(--border); }
@@ -179,6 +215,11 @@ legend { font-weight: 700; padding-inline: 4px; }
 .record-list .grow { flex: 1; min-width: 0; }
 .record-list button { text-align: left; white-space: normal; }
 #toast { position: fixed; inset: auto 24px 68px auto; margin: 0; max-width: 400px; padding: 10px 14px; border: 0; border-radius: var(--radius); color: var(--on-accent); background: var(--accent); box-shadow: var(--shadow-sm); }
+
+@media (prefers-reduced-motion: reduce) {
+    .queue-panel, .queue li, .progress-track > span, dialog, dialog::backdrop { transition: none; }
+    #run-state.complete { animation: none; }
+}
 
 @media (max-width: 1100px) {
     main { padding-inline: 12px; }

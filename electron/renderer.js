@@ -9,6 +9,9 @@ const call = (command, ...args) => api.call(command, ...args);
 const bind = (id, event, handler) => $(id).addEventListener(event, safe(handler));
 const click = (id, handler) => bind(id, "click", handler);
 const previewLimit = 100;
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const motionOut = getComputedStyle(document.documentElement).getPropertyValue("--motion-out").trim();
+const queueAnimations = new WeakMap();
 
 let busy = null;
 let backendUp = true;
@@ -97,38 +100,97 @@ function syncButtons() {
     if (records) syncRecordButtons();
 }
 
+function createQueueRow(path) {
+    const row = element("li");
+    row.draggable = true;
+    row.dataset.path = path;
+    const check = element("input");
+    check.type = "checkbox";
+    check.addEventListener("change", () => {
+        if (check.checked) selected.add(path);
+        else selected.delete(path);
+        syncButtons();
+    });
+    const file = element("button", undefined, "queue-file");
+    file.title = path;
+    file.append(element("strong", undefined, "truncate file-title"), element("small"));
+    file.addEventListener("click", safe(async () => {
+        selected = new Set([path]);
+        $("queue").querySelectorAll("input").forEach((input) => { input.checked = input === check; });
+        syncButtons();
+        if (!busy) await openPreview(path, true);
+    }));
+    row.append(check, file, element("span"));
+    return row;
+}
+
+function queuePositions(list) {
+    const viewport = list.parentElement.getBoundingClientRect();
+    const positions = new Map();
+    for (const row of list.children) {
+        const { top, bottom } = row.getBoundingClientRect();
+        if (top >= viewport.bottom) break;
+        if (bottom > viewport.top) positions.set(row, top);
+    }
+    return positions;
+}
+
+function animateQueue(list, previous, knownRows) {
+    let entered = 0;
+    for (const [row, top] of queuePositions(list)) {
+        if (previous.has(row)) {
+            const shift = previous.get(row) - top;
+            if (Math.abs(shift) >= 1) {
+                queueAnimations.set(row, row.animate(
+                    [{ transform: `translateY(${shift}px)` }, { transform: "none" }],
+                    { duration: 180, easing: motionOut },
+                ));
+            }
+        } else if (!knownRows.has(row.dataset.path) && entered < 4) {
+            queueAnimations.set(row, row.animate(
+                [{ opacity: .25, transform: "translateY(8px)" }, { opacity: 1, transform: "none" }],
+                { duration: 190, delay: entered++ * 25, easing: motionOut, fill: "backwards" },
+            ));
+        }
+    }
+}
+
 function renderQueue() {
-    selected = new Set(jobs.filter((job) => selected.has(job.path)).map((job) => job.path));
+    const list = $("queue");
+    const rows = new Map([...list.children].map((row) => [row.dataset.path, row]));
+    const paths = new Set(jobs.map((job) => job.path));
+    const changed = rows.size !== jobs.length
+        || jobs.some((job, index) => list.children[index].dataset.path !== job.path);
+    if (dragged && !paths.has(dragged)) {
+        dragged = null;
+        clearDropMarks();
+    }
+    const previous = changed && !dragged && !reducedMotion.matches ? queuePositions(list) : null;
+    for (const row of previous?.keys() ?? []) queueAnimations.get(row)?.cancel();
+    const focused = document.activeElement;
+
+    selected = new Set([...selected].filter((path) => paths.has(path)));
     $("queue-count").textContent = `${jobs.length} 个文件`;
     $("empty-queue").hidden = jobs.length > 0;
-    $("queue").replaceChildren(...jobs.map((job) => {
-        const row = element("li", undefined, job.ignored ? "ignored" : "");
-        row.draggable = true;
-        row.dataset.path = job.path;
-        const check = element("input");
-        check.type = "checkbox";
+    for (const [path, row] of rows) {
+        if (!paths.has(path)) row.remove();
+    }
+    let next = list.firstElementChild;
+    for (const job of jobs) {
+        const row = rows.get(job.path) ?? createQueueRow(job.path);
+        const [check, file, info] = row.children;
+        row.classList.toggle("ignored", job.ignored);
         check.checked = selected.has(job.path);
         check.setAttribute("aria-label", `选择 ${job.name}`);
-        check.addEventListener("change", () => {
-            if (check.checked) selected.add(job.path);
-            else selected.delete(job.path);
-            syncButtons();
-        });
-        const file = element("button", undefined, "queue-file");
-        file.title = job.path;
-        file.append(element("strong", job.name, "truncate"), element("small", job.audio ? "音频" : "视频"));
-        file.firstChild.classList.add("file-title");
-        file.addEventListener("click", safe(async () => {
-            selected = new Set([job.path]);
-            $("queue").querySelectorAll("input").forEach((input) => { input.checked = input === check; });
-            syncButtons();
-            if (!busy) await openPreview(job.path, true);
-        }));
-        const info = element("span", job.active ? "处理中" : job.ignored ? "已忽略" : job.size,
-            job.active ? "state" : "muted");
-        row.append(check, file, info);
-        return row;
-    }));
+        file.firstElementChild.textContent = job.name;
+        file.lastElementChild.textContent = job.audio ? "音频" : "视频";
+        info.textContent = job.active ? "处理中" : job.ignored ? "已忽略" : job.size;
+        info.className = job.active ? "state" : "muted";
+        if (row === next) next = next.nextElementSibling;
+        else list.insertBefore(row, next);
+    }
+    if (list.contains(focused) && document.activeElement !== focused) focused.focus({ preventScroll: true });
+    if (previous) animateQueue(list, previous, rows);
     syncButtons();
 }
 
@@ -175,9 +237,19 @@ const containsFiles = (event) => event.dataTransfer.types.includes("Files");
 let dragged = null;
 let dropRow = null;
 let dropAfter = false;
+
+function stopQueueAnimations() {
+    for (const row of $("queue").children) queueAnimations.get(row)?.cancel();
+}
+
+reducedMotion.addEventListener("change", (event) => {
+    if (event.matches) stopQueueAnimations();
+});
+
 bind("queue", "dragstart", (event) => {
     const row = event.target.closest("li");
     if (!row) return;
+    stopQueueAnimations();
     dragged = row.dataset.path;
     row.classList.add("dragged");
     event.dataTransfer.setData("application/x-subtitle-job", dragged);
@@ -192,6 +264,7 @@ function clearDropMarks() {
         node.classList.remove("dropping", "dragged", "drop-before", "drop-after");
     });
     dropRow = null;
+    dropAfter = false;
 }
 bind("queue-panel", "dragover", (event) => {
     if (!containsFiles(event) && !dragged) return;
@@ -200,29 +273,43 @@ bind("queue-panel", "dragover", (event) => {
         $("queue-panel").classList.add("dropping");
         event.dataTransfer.dropEffect = "copy";
     } else {
-        dropRow?.classList.remove("drop-before", "drop-after");
-        dropRow = event.target.closest("li");
-        const bounds = dropRow?.getBoundingClientRect();
-        dropAfter = !!bounds && event.clientY > bounds.top + bounds.height / 2;
-        dropRow?.classList.add(dropAfter ? "drop-after" : "drop-before");
+        const row = event.target.closest("li");
+        const bounds = row?.getBoundingClientRect();
+        const after = !!bounds && event.clientY > bounds.top + bounds.height / 2;
+        if (dropRow !== row || dropAfter !== after) {
+            dropRow?.classList.remove("drop-before", "drop-after");
+            dropRow = row;
+            dropAfter = after;
+            dropRow?.classList.add(after ? "drop-after" : "drop-before");
+        }
         event.dataTransfer.dropEffect = "move";
     }
 });
 for (const id of ["queue-panel", "preview-panel"]) {
     bind(id, "dragleave", (event) => {
-        if (!$(id).contains(event.relatedTarget)) $(id).classList.remove("dropping");
+        if ($(id).contains(event.relatedTarget)) return;
+        $(id).classList.remove("dropping");
+        if (id === "queue-panel") {
+            dropRow?.classList.remove("drop-before", "drop-after");
+            dropRow = null;
+        }
     });
 }
 bind("queue-panel", "drop", async (event) => {
     event.preventDefault();
-    const target = event.target.closest("li")?.dataset.path;
+    const row = event.target.closest("li");
+    const target = row?.dataset.path;
+    const bounds = row?.getBoundingClientRect();
+    const after = !!bounds && event.clientY > bounds.top + bounds.height / 2;
+    const source = dragged;
+    dragged = null;
     clearDropMarks();
     if (containsFiles(event)) {
         await addPaths([...event.dataTransfer.files].map(api.filePath).filter(Boolean), false);
-    } else if (dragged && target !== dragged) {
-        const order = jobs.map((job) => job.path).filter((path) => path !== dragged);
+    } else if (source && target !== source) {
+        const order = jobs.map((job) => job.path).filter((path) => path !== source);
         const index = order.indexOf(target);
-        order.splice(index < 0 ? order.length : index + Number(dropAfter), 0, dragged);
+        order.splice(index < 0 ? order.length : index + Number(after), 0, source);
         await call("change_queue", "reorder", order);
     }
 });
@@ -730,15 +817,23 @@ for (const button of document.querySelectorAll("[data-close]")) {
     button.addEventListener("click", () => dialogs[button.dataset.close].close());
 }
 
-function setProgress(id, percent) {
+function setProgress(id, percent, instant = false) {
     const value = Math.max(0, Math.min(100, Math.round(percent || 0)));
-    $(id === "overall" ? "overall" : "stage-progress").value = value;
+    const progress = $(id === "overall" ? "overall" : "stage-progress");
+    const track = progress.parentElement;
+    track.classList.toggle("progress-instant", instant || value < progress.value);
+    progress.value = value;
+    track.style.setProperty("--progress", value / 100);
     $(`${id}-pct`).textContent = `${value}%`;
 }
 
+function settleProgress() {
+    for (const id of ["overall", "stage-progress"]) $(id).parentElement.classList.add("progress-instant");
+}
+
 function progressBatch(event) {
-    setProgress("overall", 0);
-    setProgress("stage", 0);
+    setProgress("overall", 0, true);
+    setProgress("stage", 0, true);
     $("stage").textContent = "当前阶段";
     $("stage-detail").textContent = "";
     $("overall-detail").textContent = event.first ? `本批 ${event.total} 个文件` : `开始处理新增的 ${event.total} 个文件`;
@@ -825,24 +920,29 @@ function handleEvent(event) {
         case "done":
             log(event.message + (event.elapsed ? ` · 耗时 ${event.elapsed} · ${event.files} 个文件` : ""),
                 event.stopped || !event.failed ? "INFO" : "WARNING");
-            if (!event.stopped && !event.failed) setProgress("overall", 100);
+            if (event.stopped || event.failed) settleProgress();
+            else setProgress("overall", 100);
             $("overall-detail").textContent = event.message;
             $("run-state").textContent = event.stopped ? "已停止" : event.failed ? "有失败" : "完成";
             $("run-state").classList.toggle("error", !event.stopped && !!event.failed);
             $("run-state").classList.toggle("complete", !event.stopped && !event.failed);
             break;
         case "error":
+            settleProgress();
             log(event.message, "ERROR", event.trace);
             $("overall-detail").textContent = event.message;
             $("run-state").textContent = "有失败";
+            $("run-state").classList.remove("complete");
             $("run-state").classList.add("error");
             if (busy === "model") $("model-detail").textContent = event.message;
             toast(event.message);
             break;
         case "backend_closed":
+            settleProgress();
             backendUp = false;
             busy = null;
             $("run-state").textContent = "后端已退出";
+            $("run-state").classList.remove("complete");
             $("run-state").classList.add("error");
             log("字幕处理后端已退出，请重启程序", "ERROR", event.message);
             syncButtons();

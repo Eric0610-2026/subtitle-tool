@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from subtitle_app import electron_backend, translation
+from subtitle_app.config import Config
 from subtitle_app.srt_utils import SubtitleBlock, load_json, save_json, sanitize_blocks, sentence_cache_key
 from subtitle_app.translator import translate_only
 
@@ -30,6 +31,19 @@ class TestDesktopRegressions(unittest.TestCase):
         self.addCleanup(root_patch.stop)
         self.events = []
         self.backend = electron_backend.DesktopBackend(lambda message: self.events.append(message["event"]))
+
+    def test_legacy_light_header_uses_default_color(self):
+        config = self.root / "config.json"
+        save_json(config, {"theme": {
+            "light": {"header": " #1A1A2E ", "accent": "#315cc9"},
+            "dark": {"header": "#1a1a2e"},
+        }})
+        with patch.object(electron_backend, "cfg", Config(config)), \
+                patch.object(electron_backend, "find_tool", return_value=None):
+            themes = self.backend.initial_state()["themeOverrides"]
+        self.assertEqual(themes, {
+            "light": {"accent": "#315cc9"}, "dark": {"header": "#1a1a2e"},
+        })
 
     def test_loads_nonempty_ignore_and_migrates_legacy_progress(self):
         path = self.root / "movie.mp4"

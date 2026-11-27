@@ -85,10 +85,16 @@
                 <div class="panel-head"><h2 id="progress-heading">处理进度</h2><span id="run-state" class="state">就绪</span></div>
                 <div class="progress-body">
                     <div class="progress-label"><strong>总进度</strong><span id="overall-pct">0%</span></div>
-                    <progress id="overall" max="100" value="0" aria-label="总进度"></progress>
+                    <div class="progress-track">
+                        <progress id="overall" max="100" value="0" aria-label="总进度"></progress>
+                        <span aria-hidden="true"></span>
+                    </div>
                     <p id="overall-detail" class="muted" aria-live="polite">等待开始</p>
                     <div class="progress-label"><strong id="stage">当前阶段</strong><span id="stage-pct">0%</span></div>
-                    <progress id="stage-progress" max="100" value="0" aria-label="当前阶段进度"></progress>
+                    <div class="progress-track">
+                        <progress id="stage-progress" max="100" value="0" aria-label="当前阶段进度"></progress>
+                        <span aria-hidden="true"></span>
+                    </div>
                     <p id="stage-detail" class="muted truncate"></p>
                     <p id="counter" class="muted">已转写 0 / 已翻译 0 / 缓存 0</p>
                 </div>

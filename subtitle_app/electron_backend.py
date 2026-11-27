@@ -89,6 +89,9 @@ class DesktopBackend:
                 key: color for key, color in getattr(colors, "__dict__", {}).items()
                 if isinstance(color, str) and color != defaults.get(mode, {}).get(key)
             }
+        # Older configs used a dark default header even in the light theme.
+        if themes["light"].get("header", "").strip().lower() == "#1a1a2e":
+            themes["light"].pop("header")
         return {
             "settings": self.settings, "jobs": self.queue(), "busy": self.task_kind,
             "warnings": warnings, "handoffPort": HANDOFF_PORT,
