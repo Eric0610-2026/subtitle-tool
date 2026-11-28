@@ -16,6 +16,7 @@ import concurrent.futures
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime
+from itertools import takewhile
 from pathlib import Path
 from threading import Lock
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -23,7 +24,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from .config import cfg
 from .local_service import local_model_name, translation_endpoint
 from .srt_utils import (
-    SubtitleBlock, split_sentences, sentence_cache_key,
+    PREVIEW_BLOCK_LIMIT, SubtitleBlock, split_sentences, sentence_cache_key,
     load_json, save_json, is_cjk,
 )
 
@@ -367,7 +368,8 @@ class TranslationClient:
                          is_bilingual: bool, state_path: Optional[Path] = None,
                          translation_concurrency: int = 1,
                          stop_check: Optional[Callable[[], bool]] = None, *,
-                         fallback_indexes: Optional[set[int]] = None) -> List[str]:
+                         fallback_indexes: Optional[set[int]] = None,
+                         on_preview: Optional[Callable[[List[str]], None]] = None) -> List[str]:
         self._stop_check = stop_check
         if source_lang.startswith("zh") and self.target_lang.startswith("zh"):
             return [block.text for block in blocks]
@@ -440,6 +442,26 @@ class TranslationClient:
                         self.cache.pop(key, None)
                 sent_trans[gsid] = ""
                 to_translate.append((gsid, sent))
+
+        preview_blocks = blocks[:PREVIEW_BLOCK_LIMIT] if on_preview else []
+        preview_sentences = list(takewhile(lambda entry: entry[1] < len(preview_blocks), flat))
+        last_preview = [""] * len(preview_blocks)
+
+        def publish_preview():
+            nonlocal last_preview
+            if on_preview is None:
+                return
+            with self._cache_lock:
+                translations = {gsid: sent_trans.get(gsid, "") for gsid, _, _ in preview_sentences}
+            pending = {index for gsid, index, _ in preview_sentences if not translations[gsid]}
+            texts = _reassemble_blocks(preview_blocks, preview_sentences, translations)
+            texts = ["" if index in pending or text == block.text else text
+                     for index, (block, text) in enumerate(zip(preview_blocks, texts))]
+            if texts != last_preview:
+                last_preview = texts
+                on_preview(texts)
+
+        publish_preview()
 
         # 去重
         text_to_gsid: Dict[str, List[int]] = {}
@@ -582,6 +604,7 @@ class TranslationClient:
                             _reassemble_blocks(blocks, flat, sent_trans), missing_count)
                 else:
                     consecutive_empty = 0
+                    publish_preview()
                 # 崩溃后最多重做 4 批；主动停止/异常仍由 _abort_translation 立即落盘。
                 if state_path and (completed_count == 0
                                    or (completed_count + 1) % STATE_CHECKPOINT_BATCHES == 0
@@ -650,6 +673,8 @@ class TranslationClient:
                     raise
                 except Exception as e:
                     logger.warning("单条补翻失败 %r: %s", orig[:80], e)
+                if got_translation:
+                    publish_preview()
                 # 熔断统计：异常/无译文/译文=原文（拒译）都算无进展，
                 # 连续过多说明 API 不可用，放弃剩余补翻避免拖死整个文件
                 consec_fail = 0 if got_translation else consec_fail + 1

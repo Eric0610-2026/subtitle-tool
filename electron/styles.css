@@ -20,7 +20,8 @@
     --shadow-sm: 0 1px 3px light-dark(#101e100d, #0004);
     --radius-lg: 10px;
     --shadow: 0 2px 8px #101e1012;
-    --motion-out: cubic-bezier(.16, 1, .3, 1);
+    --motion-out: cubic-bezier(.22, 1, .36, 1);
+    --motion-move: cubic-bezier(.2, 0, .38, .9);
     font: 13.5px/1.5 "Microsoft YaHei UI", "Segoe UI", sans-serif;
     background: var(--bg);
     color: var(--ink);
@@ -35,8 +36,13 @@ button, input:not([type="checkbox"]), select, textarea {
     border-radius: var(--radius);
     background: var(--surface);
 }
-button { min-height: 30px; padding: 4px 10px; font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap; transition: background .12s, border-color .12s, color .12s; }
+button {
+    min-height: 30px; padding: 4px 10px; font-size: 12px; font-weight: 500;
+    cursor: pointer; white-space: nowrap;
+    transition: background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out, scale 100ms var(--motion-out);
+}
 button:hover:enabled { background: var(--soft); border-color: var(--accent); }
+button:active:enabled { scale: .98; }
 button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
@@ -82,8 +88,8 @@ main { display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 8px; padding
 .workspace label { font-size: 12.5px; font-weight: 500; }
 .dashboard {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
-    grid-template-rows: minmax(200px, 1.4fr) minmax(170px, 1fr);
+    grid-template-columns: minmax(390px, 1fr) minmax(0, 1.2fr);
+    grid-template-rows: minmax(0, 1fr) clamp(196px, 22vh, 228px);
     gap: 8px;
 }
 .panel { border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); min-width: 0; box-shadow: var(--shadow-sm); }
@@ -105,7 +111,7 @@ section.panel { display: flex; flex-direction: column; min-height: 0; overflow: 
 .scroll { overflow: auto; min-height: 0; flex: 1; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
 .empty { display: grid; align-content: center; justify-items: center; gap: 5px; min-height: 120px; height: 100%; padding: 14px; text-align: center; }
 .empty span { color: var(--muted); font-size: 12px; }
-#empty-queue { margin: 9px; border: 1px dashed var(--border); border-radius: var(--radius); }
+#empty-queue { height: calc(100% - 18px); margin: 9px; border: 1px dashed var(--border); border-radius: var(--radius); }
 .drop-mark {
     display: grid; place-items: center;
     color: var(--accent); background: var(--tint);
@@ -134,12 +140,12 @@ section.panel { display: flex; flex-direction: column; min-height: 0; overflow: 
 .queue-file .file-title { display: block; }
 .ignored .queue-file strong { text-decoration: line-through; color: var(--muted); }
 .state { font-size: 11.5px; font-weight: 500; color: var(--accent); background: var(--tint); border-radius: var(--radius-sm); padding: 2px 7px; }
-#run-state.complete { color: var(--accent); animation: run-complete 240ms var(--motion-out); }
+#run-state.complete { color: var(--ink); animation: run-complete 380ms var(--motion-out); }
+#run-state.complete::before { content: "✓" / ""; margin-inline-end: 4px; }
 #run-state.error { color: var(--danger); }
 @keyframes run-complete {
-    0% { transform: scale(.96); }
-    60% { transform: scale(1.045); }
-    100% { transform: none; }
+    from { background-color: color-mix(in srgb, var(--accent) 26%, var(--surface)); }
+    to { background-color: var(--tint); }
 }
 
 table { border-collapse: collapse; width: 100%; table-layout: fixed; font-size: 12px; }
@@ -149,6 +155,7 @@ th, td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: l
 th { color: var(--muted); }
 th:first-child { width: 44px; }
 th:nth-child(2) { width: 120px; }
+#translation-heading, #preview-rows td:nth-child(4) { border-inline-start: 1px solid var(--border); }
 td:first-child, .time { font: 11.5px/1.5 "Cascadia Mono", Consolas, monospace; color: var(--muted); }
 td { white-space: pre-wrap; overflow-wrap: anywhere; }
 tbody tr:hover { background: var(--soft); }
@@ -161,7 +168,7 @@ tbody tr:nth-child(even) { background: var(--row); }
 .progress-track > span {
     display: block; height: 100%; border-radius: inherit; background: var(--accent);
     transform: scaleX(var(--progress, 0)); transform-origin: left;
-    transition: transform 150ms var(--motion-out);
+    transition: transform 190ms var(--motion-out);
 }
 .progress-instant > span { transition: none; }
 #counter { border-top: 1px solid var(--border); padding-top: 5px; }
@@ -178,20 +185,28 @@ dialog {
     width: min(620px, calc(100vw - 48px)); max-height: calc(100vh - 48px); padding: 0;
     box-shadow: 0 12px 40px light-dark(#101e1020, #0007);
     opacity: 0;
-    transform: translateY(8px) scale(.99);
-    transition: opacity 130ms ease-in, transform 130ms ease-in, display 130ms allow-discrete, overlay 130ms allow-discrete;
+    translate: 0 3px;
+    scale: .99;
+    transition: opacity 125ms ease-in, translate 125ms ease-in, scale 125ms ease-in,
+        display 125ms allow-discrete, overlay 125ms allow-discrete;
 }
-dialog[open] { opacity: 1; transform: none; transition-duration: 210ms; transition-timing-function: var(--motion-out); }
+dialog[open] {
+    opacity: 1;
+    translate: 0 0;
+    scale: 1;
+    transition-duration: 210ms;
+    transition-timing-function: var(--motion-out);
+}
 dialog.wide { width: min(800px, calc(100vw - 48px)); }
 dialog::backdrop {
     background: light-dark(#101e1060, #0009);
     opacity: 0;
-    transition: opacity 130ms ease-in, display 130ms allow-discrete, overlay 130ms allow-discrete;
+    transition: opacity 125ms ease-in, display 125ms allow-discrete, overlay 125ms allow-discrete;
 }
-dialog[open]::backdrop { opacity: 1; transition-duration: 210ms; transition-timing-function: var(--motion-out); }
+dialog[open]::backdrop { opacity: 1; transition-duration: 190ms; transition-timing-function: ease-out; }
 dialog:not([open]), dialog:not([open])::backdrop { pointer-events: none; }
 @starting-style {
-    dialog[open] { opacity: 0; transform: translateY(8px) scale(.99); }
+    dialog[open] { opacity: 0; translate: 0 7px; scale: .98; }
     dialog[open]::backdrop { opacity: 0; }
 }
 .dialog-head, .dialog-foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 11px 15px; }
@@ -217,7 +232,8 @@ legend { font-weight: 700; padding-inline: 4px; }
 #toast { position: fixed; inset: auto 24px 68px auto; margin: 0; max-width: 400px; padding: 10px 14px; border: 0; border-radius: var(--radius); color: var(--on-accent); background: var(--accent); box-shadow: var(--shadow-sm); }
 
 @media (prefers-reduced-motion: reduce) {
-    .queue-panel, .queue li, .progress-track > span, dialog, dialog::backdrop { transition: none; }
+    button, .queue-panel, .preview-panel.dropping, .queue li, .progress-track > span, dialog, dialog::backdrop { transition: none; }
+    button:active:enabled { scale: none; }
     #run-state.complete { animation: none; }
 }
 

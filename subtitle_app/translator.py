@@ -10,11 +10,12 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 from .config import cfg
 from .srt_utils import (
-    safe_stem, parse_srt, sanitize_blocks, write_srt, seconds_to_srt_time, has_chinese, to_simplified,
+    PREVIEW_BLOCK_LIMIT, SubtitleBlock, safe_stem, parse_srt, sanitize_blocks, write_srt,
+    seconds_to_srt_time, has_chinese, to_simplified,
     load_json, save_json, IGNORE_FILE,
     match_video_for_subtitle, split_bilingual_subtitles, collapse_repeated_letters,
 )
@@ -117,6 +118,14 @@ def _preview_translation(src: str, t: str) -> str:
     return t.strip()
 
 
+def _paired_preview_text(blocks: Iterable[SubtitleBlock], translations: Iterable[str]) -> str:
+    rows = []
+    for block, translation in zip(blocks, translations):
+        source = " ".join(line.strip() for line in block.text.splitlines() if line.strip())
+        rows.append(f"{block.index}\n{block.timing}\n{source}\n{translation}".rstrip())
+    return "\n\n".join(rows)
+
+
 def translate_stage(result: dict, opts: dict, post: Callable) -> None:
     """翻译阶段入口：消费转写结果，执行翻译+整理输出"""
     post({"type": "translate_status", "file": result["item"].name,
@@ -198,6 +207,15 @@ def translate_only(source_srt: Path, output_dir: Path, item: Path,
         if already_translated_idx:
             post({"type": "log", "message": f"检测到 {len(already_translated_idx)} 条已有中文翻译，跳过翻译", "level": "INFO"})
 
+        preview_blocks = blocks[:PREVIEW_BLOCK_LIMIT]
+
+        def show_translation_preview(translations=()):
+            translated = dict(zip(need_translate_idx, translations))
+            post({"type": "translation_preview", "file": str(item), "message": _paired_preview_text(
+                preview_blocks, (translated.get(i, "") for i in range(len(preview_blocks))))})
+
+        show_translation_preview()
+
         # 本地 llama-server 以 --parallel 1 运行：批次并发固定 1，
         # 多线程并发只会排队等待，还有把请求拖过 API 超时的风险
         send_all = opts.get("send_all", False)
@@ -233,7 +251,8 @@ def translate_only(source_srt: Path, output_dir: Path, item: Path,
                 need_texts = client.translate_blocks(need_blocks, detected_lang,
                                                      is_bilingual, state_path,
                                                      stop_check=is_stopped,
-                                                     fallback_indexes=fallback_indexes)
+                                                     fallback_indexes=fallback_indexes,
+                                                     on_preview=show_translation_preview)
                 fallback_rows = {need_translate_idx[index] for index in fallback_indexes}
                 zh_texts = [""] * len(blocks)
                 for j, i in enumerate(need_translate_idx):
@@ -291,17 +310,12 @@ def translate_only(source_srt: Path, output_dir: Path, item: Path,
             final_texts = [collapse_repeated_letters(to_simplified(t)) for t in final_texts]
         write_srt(translated_srt, blocks, final_texts)
 
-        # 标准 SRT 块结构（序号/时间/原文/译文），供预览表格解析；
-        # 双语模式下 final_texts 已是"原文\n译文"合并文本，译文列只取纯译文行，避免原文重复显示
-        preview_lines = []
-        for b, t in zip(blocks, final_texts):
-            preview_lines.append(str(b.index))
-            preview_lines.append(b.timing)
-            preview_lines.append(b.text.strip())
-            preview_lines.append(_preview_translation(b.text, t))
-            preview_lines.append("")
-        post({"type": "preview", "message": "\n".join(preview_lines),
-              "fallback_rows": sorted(fallback_rows), "paired_preview": True})
+        preview_texts = (
+            "" if i in fallback_rows and b.text.strip() == text.strip() else _preview_translation(b.text, text)
+            for i, (b, text) in enumerate(zip(blocks, final_texts))
+        )
+        post({"type": "preview", "message": _paired_preview_text(blocks, preview_texts),
+              "fallback_rows": sorted(fallback_rows), "paired_preview": True, "file": str(item)})
 
         if state_path and state_path.exists():
             try:

@@ -361,7 +361,7 @@ class TestTranslateOnlyWithTranslation(unittest.TestCase):
                         "translation_only": translation_only, "_bump_translated": bump}
 
                 def translate(client, blocks, source_lang, is_bilingual, state_path,
-                              stop_check=None, fallback_indexes=None):
+                              stop_check=None, fallback_indexes=None, on_preview=None):
                     from subtitle_app.srt_utils import save_json
                     save_json(state_path, {
                         "target_lang": "zh", "name_glossary": "",
@@ -444,7 +444,47 @@ class TestTranslateOnlyWithTranslation(unittest.TestCase):
                 preview = next(event for event in events if event["type"] == "preview")
                 preview_blocks = split_srt_blocks(preview["message"])
                 self.assertEqual(preview["fallback_rows"], [len(preview_blocks) - 1])
-                self.assertEqual(preview_blocks[-1].splitlines()[2], "World")
+                self.assertEqual(preview_blocks[-1].splitlines()[2:], ["World"])
+
+    def test_preview_shows_completed_batches_before_final_output(self):
+        from subtitle_app.srt_utils import PREVIEW_BLOCK_LIMIT, parse_srt_text
+        from subtitle_app.translator import translate_only
+
+        source_texts = ["Hello", "已有中文"] + ["World"] * (PREVIEW_BLOCK_LIMIT - 1)
+        blocks = [_make_block(i + 1, i, i + 1, text) for i, text in enumerate(source_texts)]
+        source = _make_srt(self.d / "live.en.srt", blocks)
+        item = self.d / "live.wav"
+        events = []
+        first_preview = threading.Event()
+
+        def post(event):
+            events.append(event)
+            if event["type"] == "translation_preview" and "你好" in event["message"]:
+                first_preview.set()
+
+        def translate(client, texts, context="", depth=0):
+            if texts == ["Hello"]:
+                return [{"id": 1, "zh": "你好"}]
+            self.assertEqual(texts, ["World"])
+            self.assertTrue(first_preview.wait(5), "首批译文应在下一批返回前进入预览")
+            return [{"id": 1, "zh": "世界"}]
+
+        opts = {"work_dir": str(self.d), "language": "en", "translation_batch_size": 1}
+        with patch("subtitle_app.translator.ensure_running", return_value=(True, "ok", False)), \
+                patch("subtitle_app.translation.TranslationClient._translate_batch", translate):
+            translate_only(source, self.d, item, 1, 1, opts, post)
+
+        live = [event for event in events if event["type"] == "translation_preview"]
+        self.assertEqual(len(live), 3)
+        self.assertTrue(all(event["file"] == str(item) for event in live))
+        previews = [parse_srt_text(event["message"]) for event in live]
+        self.assertTrue(all(len(rows) == PREVIEW_BLOCK_LIMIT for rows in previews))
+        self.assertEqual([block.text for block in previews[0][:3]], source_texts[:3])
+        self.assertEqual([block.text for block in previews[1][:3]], ["Hello\n你好", "已有中文", "World"])
+        self.assertEqual(previews[2][-1].text, "World\n世界")
+        final = next(event for event in events if event["type"] == "preview")
+        self.assertTrue(final["paired_preview"])
+        self.assertEqual(len(parse_srt_text(final["message"])), len(source_texts))
 
     def test_translate_output_modes(self):
         """双语/纯译文写入对应内容；预览译文列不重复原文。"""

@@ -10,8 +10,10 @@ const bind = (id, event, handler) => $(id).addEventListener(event, safe(handler)
 const click = (id, handler) => bind(id, "click", handler);
 const previewLimit = 100;
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
-const motionOut = getComputedStyle(document.documentElement).getPropertyValue("--motion-out").trim();
-const queueAnimations = new WeakMap();
+const motionStyles = getComputedStyle(document.documentElement);
+const motionOut = motionStyles.getPropertyValue("--motion-out").trim();
+const motionMove = motionStyles.getPropertyValue("--motion-move").trim();
+const activeMotion = new WeakMap();
 
 let busy = null;
 let backendUp = true;
@@ -36,6 +38,24 @@ function element(tag, text, className) {
     if (text !== undefined) node.textContent = text;
     if (className) node.className = className;
     return node;
+}
+
+function stopMotion(target) {
+    activeMotion.get(target)?.cancel();
+}
+
+function playMotion(target, frames, { duration, delay = 0, easing = motionOut }) {
+    stopMotion(target);
+    if (!reducedMotion.matches) {
+        activeMotion.set(target, target.animate(frames, { duration, delay, easing, fill: "backwards" }));
+    }
+}
+
+function reveal(target, { x = 0, y = 7, duration = 215, opacity = .2, delay = 0 } = {}) {
+    playMotion(target, [
+        { opacity, translate: `${x}px ${y}px` },
+        { opacity: 1, translate: "0 0" },
+    ], { duration, delay });
 }
 
 function safe(handler) {
@@ -87,7 +107,7 @@ function syncButtons() {
     $("media-start").disabled = !idle || !media?.entries.length;
     $("editor-offset").disabled = $("save-edits").disabled = !idle;
     ["open-srt", "quality", "edit-srt", "preview-offset", "preview-save"].forEach((id) => {
-        $(id).disabled = !idle || (id !== "open-srt" && !preview.text);
+        $(id).disabled = !idle || (id !== "open-srt" && (!preview.text || preview.pending));
     });
     $("show-output").disabled = !outputPath;
     const availableSelection = jobs.some((job) => selected.has(job.path) && !job.active);
@@ -141,21 +161,16 @@ function animateQueue(list, previous, knownRows) {
         if (previous.has(row)) {
             const shift = previous.get(row) - top;
             if (Math.abs(shift) >= 1) {
-                queueAnimations.set(row, row.animate(
-                    [{ transform: `translateY(${shift}px)` }, { transform: "none" }],
-                    { duration: 180, easing: motionOut },
-                ));
+                playMotion(row, [{ translate: `0 ${shift}px` }, { translate: "0 0" }],
+                    { duration: 230, easing: motionMove });
             }
         } else if (!knownRows.has(row.dataset.path) && entered < 4) {
-            queueAnimations.set(row, row.animate(
-                [{ opacity: .25, transform: "translateY(8px)" }, { opacity: 1, transform: "none" }],
-                { duration: 190, delay: entered++ * 25, easing: motionOut, fill: "backwards" },
-            ));
+            reveal(row, { duration: 230, opacity: .2, delay: entered++ * 20 });
         }
     }
 }
 
-function renderQueue() {
+function renderQueue(animate = true) {
     const list = $("queue");
     const rows = new Map([...list.children].map((row) => [row.dataset.path, row]));
     const paths = new Set(jobs.map((job) => job.path));
@@ -165,8 +180,8 @@ function renderQueue() {
         dragged = null;
         clearDropMarks();
     }
-    const previous = changed && !dragged && !reducedMotion.matches ? queuePositions(list) : null;
-    for (const row of previous?.keys() ?? []) queueAnimations.get(row)?.cancel();
+    const previous = animate && changed && !dragged && !reducedMotion.matches ? queuePositions(list) : null;
+    for (const row of previous?.keys() ?? []) stopMotion(row);
     const focused = document.activeElement;
 
     selected = new Set([...selected].filter((path) => paths.has(path)));
@@ -238,18 +253,17 @@ let dragged = null;
 let dropRow = null;
 let dropAfter = false;
 
-function stopQueueAnimations() {
-    for (const row of $("queue").children) queueAnimations.get(row)?.cancel();
-}
-
 reducedMotion.addEventListener("change", (event) => {
-    if (event.matches) stopQueueAnimations();
+    if (!event.matches) return;
+    for (const animation of document.getAnimations()) {
+        if (activeMotion.get(animation.effect?.target) === animation) animation.cancel();
+    }
 });
 
 bind("queue", "dragstart", (event) => {
     const row = event.target.closest("li");
     if (!row) return;
-    stopQueueAnimations();
+    for (const queued of $("queue").children) stopMotion(queued);
     dragged = row.dataset.path;
     row.classList.add("dragged");
     event.dataTransfer.setData("application/x-subtitle-job", dragged);
@@ -342,18 +356,25 @@ function previewRows(text, limit = previewLimit) {
     return starts.slice(0, limit).map((start, idx) => normal.slice(start, starts[idx + 1]).trim());
 }
 
-function setPreview(text = "", path = null, { live = false, fallback = [], paired = false } = {}) {
-    const frozen = live && (preview.rows?.length ?? 0) >= previewLimit;
+function setPreview(text = "", path = null, { live = false, fallback = [], paired = false,
+    pending = false, file = "" } = {}) {
+    const frozen = live && !paired && !preview.paired && (preview.rows?.length ?? 0) >= previewLimit;
+    const newFile = file && file !== preview.file;
     previewVersion++;
-    preview = { text, path, fallback, paired, frozen, rows: frozen ? preview.rows : previewRows(text) };
+    preview = { text, path, fallback, paired, pending, file, frozen, rows: frozen ? preview.rows : previewRows(text) };
     if (!frozen) renderPreview();
+    if (newFile) $("preview-table").parentElement.scrollTop = 0;
     labelPreview();
 }
 
 function renderPreview() {
     const rows = preview.rows || [];
+    const body = $("preview-rows");
+    const empty = $("empty-preview");
+    stopMotion(body);
+    stopMotion(empty);
     $("translation-heading").hidden = !preview.paired;
-    $("preview-rows").replaceChildren(...rows.map((block, index) => {
+    body.replaceChildren(...rows.map((block, index) => {
         const row = element("tr");
         const header = timingPattern.exec(block);
         const text = header ? block.slice(header[0].length) : block;
@@ -365,20 +386,26 @@ function renderPreview() {
         return row;
     }));
     $("preview-table").hidden = !rows.length;
-    $("empty-preview").hidden = !!rows.length;
+    empty.hidden = !!rows.length;
     $("preview-count").textContent = rows.length ? (rows.length === previewLimit ? "前 100 段" : `${rows.length} 段`) : "";
 }
 
 function labelPreview() {
-    $("preview-file").textContent = preview.path ? nameOf(preview.path) : preview.text ? "当前预览" : "";
-    $("preview-file").title = preview.path || "";
+    const file = preview.path || preview.file;
+    $("preview-file").textContent = file ? nameOf(file) : preview.text ? "当前预览" : "";
+    $("preview-file").title = file;
     syncButtons();
 }
 
 async function openPreview(path, isMedia) {
     const version = ++previewVersion;
     const { text, path: source } = await call("preview", path, isMedia);
-    if (version === previewVersion && !busy) setPreview(text, source);
+    if (version !== previewVersion || busy) return;
+    const changed = source !== preview.path || text !== preview.text;
+    setPreview(text, source);
+    if (changed) {
+        reveal($(preview.rows.length ? "preview-rows" : "empty-preview"), { y: 4, duration: 185, opacity: .35 });
+    }
 }
 
 async function saveSubtitle(text, path) {
@@ -452,7 +479,9 @@ function editorText() {
 
 function showEditorPage(index) {
     editor.page = Math.max(0, Math.min(index, editor.pages.length - 1));
-    $("editor-text").value = editor.pages[editor.page];
+    const field = $("editor-text");
+    stopMotion(field);
+    field.value = editor.pages[editor.page];
     $("editor-page").value = editor.page + 1;
     $("editor-page").max = editor.pages.length;
     $("editor-pages").textContent = editor.pages.length;
@@ -461,8 +490,11 @@ function showEditorPage(index) {
 }
 
 function goToEditorPage(page) {
+    const previous = editor.page;
     saveEditorPage();
     showEditorPage(page);
+    const direction = Math.sign(editor.page - previous);
+    if (direction) reveal($("editor-text"), { x: direction * 10, y: 0, duration: 190, opacity: .4 });
 }
 
 function selectEditorText(start, length) {
@@ -498,12 +530,18 @@ click("edit-srt", () => openEditor(false));
 click("quality", () => openEditor(true));
 bind("preview-rows", "dblclick", (event) => {
     const row = event.target.closest("tr");
-    if (row && !busy && !preview.frozen) return openEditor(false, row.sectionRowIndex);
+    if (row && !busy && !preview.frozen && !preview.pending) return openEditor(false, row.sectionRowIndex);
 });
 click("previous-page", () => goToEditorPage(editor.page - 1));
 click("next-page", () => goToEditorPage(editor.page + 1));
 bind("editor-page", "change", () => goToEditorPage($("editor-page").valueAsNumber - 1 || 0));
-bind("editor-text", "input", () => { $("issue-panel").hidden = true; });
+bind("editor-text", "input", (event) => {
+    stopMotion(event.currentTarget);
+    $("issue-panel").hidden = true;
+});
+dialogs["editor-dialog"].addEventListener("close", () => {
+    if (!dialogs["editor-dialog"].open) stopMotion($("editor-text"));
+});
 bind("page-size", "change", async () => {
     const index = editor.page * editor.size;
     const result = await call("analyze", editorText(), editor.fallback, editor.paired);
@@ -722,7 +760,7 @@ function syncRecordButtons() {
     $("records-clear").disabled = !backendUp || !!busy || !recordEntries().length;
 }
 
-function renderRecords() {
+function renderRecords(direction = 0) {
     const isCache = records.kind === "cache";
     const entries = recordEntries();
     const pages = Math.max(1, Math.ceil(entries.length / recordsPerPage));
@@ -735,7 +773,9 @@ function renderRecords() {
         tab.classList.toggle("tint", tab.dataset.records === records.group);
     }
     const begin = records.page * recordsPerPage;
-    $("records-list").replaceChildren(...entries.slice(begin, begin + recordsPerPage).map(([key, value]) => {
+    const list = $("records-list");
+    stopMotion(list);
+    list.replaceChildren(...entries.slice(begin, begin + recordsPerPage).map(([key, value]) => {
         const li = element("li");
         const check = element("input");
         check.type = "checkbox";
@@ -752,10 +792,11 @@ function renderRecords() {
         li.append(check, label);
         return li;
     }));
-    if (!entries.length) $("records-list").append(element("li", "暂无记录", "muted"));
+    if (!entries.length) list.append(element("li", "暂无记录", "muted"));
     $("record-page").textContent = `第 ${records.page + 1} / ${pages} 页`;
     $("records-prev").disabled = records.page === 0;
     $("records-next").disabled = records.page === pages - 1;
+    if (direction) reveal(list, { x: direction * 10, y: 0, duration: 215, opacity: .35 });
     syncRecordButtons();
 }
 
@@ -767,16 +808,21 @@ async function openRecords(kind) {
 
 click("history", () => openRecords("history"));
 click("cache", () => openRecords("cache"));
-click("records-prev", () => { records.page--; renderRecords(); });
-click("records-next", () => { records.page++; renderRecords(); });
+click("records-prev", () => { records.page--; renderRecords(-1); });
+click("records-next", () => { records.page++; renderRecords(1); });
 for (const tab of document.querySelectorAll("[data-records]")) {
     tab.addEventListener("click", () => {
+        const switching = records.group !== tab.dataset.records;
+        const direction = switching ? (tab.dataset.records === "ignored" ? 1 : -1) : 0;
         records.group = tab.dataset.records;
         records.page = 0;
         records.selected.clear();
-        renderRecords();
+        renderRecords(direction);
     });
 }
+dialogs["records-dialog"].addEventListener("close", () => {
+    if (!dialogs["records-dialog"].open) stopMotion($("records-list"));
+});
 click("records-remove", async () => {
     const selectedKeys = [...records.selected];
     if (!await api.confirm(`${$("records-remove").textContent}的 ${selectedKeys.length} 条记录？`,
@@ -828,12 +874,14 @@ function setProgress(id, percent, instant = false) {
 }
 
 function settleProgress() {
+    stopMotion($("stage"));
     for (const id of ["overall", "stage-progress"]) $(id).parentElement.classList.add("progress-instant");
 }
 
 function progressBatch(event) {
     setProgress("overall", 0, true);
     setProgress("stage", 0, true);
+    stopMotion($("stage"));
     $("stage").textContent = "当前阶段";
     $("stage-detail").textContent = "";
     $("overall-detail").textContent = event.first ? `本批 ${event.total} 个文件` : `开始处理新增的 ${event.total} 个文件`;
@@ -845,7 +893,12 @@ function progressBatch(event) {
 }
 
 function progress(event) {
-    $("stage").textContent = event.stage || "处理中";
+    const stage = $("stage");
+    const name = event.stage || "处理中";
+    if (stage.textContent !== name) {
+        stage.textContent = name;
+        reveal(stage, { y: 3, duration: 150, opacity: .4 });
+    }
     $("stage-detail").textContent = event.detail || "";
     $("stage-detail").title = event.detail || "";
     setProgress("stage", event.percent);
@@ -901,7 +954,11 @@ function handleEvent(event) {
             }
             break;
         case "preview":
-            setPreview(event.message, event.source_path, { live: true, paired: event.paired_preview, fallback: event.fallback_rows });
+            setPreview(event.message, event.source_path, { live: true, paired: event.paired_preview,
+                fallback: event.fallback_rows, file: event.file });
+            break;
+        case "translation_preview":
+            setPreview(event.message, null, { paired: true, pending: true, file: event.file });
             break;
         case "output_path":
             outputPath = event.path;
@@ -991,7 +1048,8 @@ safe(async () => {
         setting(id).replaceChildren(...entries.map(([value, label]) => new Option(label, value)));
     }
     setPreview();
-    renderQueue();
+    renderQueue(false);
+    reveal(document.querySelector("main"), { opacity: .35 });
     log("应用就绪");
     for (const message of state.warnings) log(message, "WARNING");
 })();
