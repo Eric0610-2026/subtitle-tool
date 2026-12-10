@@ -19,6 +19,19 @@ part 'dialogs.dart';
 const title = '本地字幕生成工具';
 const easeOut = Cubic(.22, 1, .36, 1);
 
+typedef _Appearance = ({ThemeMode mode, Color? accent});
+
+final _hexColorPattern = RegExp(r'^#?([0-9a-fA-F]{6})$');
+
+Color? _parseHexColor(Object? value) {
+  if (value is! String) return null;
+  final hex = _hexColorPattern.firstMatch(value.trim())?.group(1);
+  return hex == null ? null : Color(0xff000000 | int.parse(hex, radix: 16));
+}
+
+String _formatHexColor(Color color) =>
+    '#${(color.toARGB32() & 0xffffff).toRadixString(16).padLeft(6, '0').toUpperCase()}';
+
 Duration motion(BuildContext context, int ms) =>
     MediaQuery.disableAnimationsOf(context) ? Duration.zero : Duration(milliseconds: ms);
 
@@ -59,6 +72,7 @@ class DesktopState extends ChangeNotifier
   StreamSubscription<Json>? _events;
   RandomAccessFile? _instance;
   Timer? _windowTimer;
+  Future<void> _windowSave = Future.value();
   Offset? _normalPosition;
   Size? _normalSize;
   bool ready = false;
@@ -77,7 +91,10 @@ class DesktopState extends ChangeNotifier
   String modelDetail = '';
   int overall = 0, stagePercent = 0, previewVersion = 0, previewMotion = 0;
   PreviewData preview = PreviewData();
-  ThemeMode theme = ThemeMode.system;
+  _Appearance _savedAppearance = (mode: ThemeMode.system, accent: null);
+  _Appearance? _previewAppearance;
+
+  _Appearance get appearance => _previewAppearance ?? _savedAppearance;
 
   bool get idle => ready && busy == null;
   bool get canChangeQueue =>
@@ -108,9 +125,12 @@ class DesktopState extends ChangeNotifier
     } on Exception {
       savedWindow = {};
     }
-    theme = ThemeMode.values.firstWhere(
-      (mode) => mode.name == savedWindow['theme'],
-      orElse: () => ThemeMode.system,
+    _savedAppearance = (
+      mode: ThemeMode.values.firstWhere(
+        (mode) => mode.name == savedWindow['theme'],
+        orElse: () => ThemeMode.system,
+      ),
+      accent: _parseHexColor(savedWindow['themeAccent']),
     );
     _normalSize = savedSize;
     _normalPosition = savedPosition;
@@ -436,14 +456,17 @@ class DesktopState extends ChangeNotifier
     await windowManager.focus();
   }
 
-  Future<void> changeTheme(ThemeMode value) async {
-    theme = value;
+  void previewAppearance(_Appearance? value) {
+    final previous = appearance;
+    _previewAppearance = value;
+    if (appearance == previous) return;
     notifyListeners();
-    await syncWindowBrightness();
-    await saveWindow();
+    if (appearance.mode != previous.mode) unawaited(syncWindowBrightness());
   }
 
-  Future<void> syncWindowBrightness() => windowManager.setBrightness(switch (theme) {
+  Future<void> saveAppearance(_Appearance value) => _writeWindowState(appearance: value);
+
+  Future<void> syncWindowBrightness() => windowManager.setBrightness(switch (appearance.mode) {
     ThemeMode.system => WidgetsBinding.instance.platformDispatcher.platformBrightness,
     ThemeMode.light => Brightness.light,
     ThemeMode.dark => Brightness.dark,
@@ -451,7 +474,7 @@ class DesktopState extends ChangeNotifier
 
   @override
   void didChangePlatformBrightness() {
-    if (theme == ThemeMode.system && !closing) unawaited(syncWindowBrightness());
+    if (appearance.mode == ThemeMode.system && !closing) unawaited(syncWindowBrightness());
   }
 
   @override
@@ -470,25 +493,40 @@ class DesktopState extends ChangeNotifier
 
   Future<void> saveWindow() async {
     try {
+      await _writeWindowState();
+    } on Exception {
+      // Window bounds are optional.
+    }
+  }
+
+  Future<void> _writeWindowState({_Appearance? appearance}) {
+    final save = _windowSave.then((_) async {
       final maximized = await windowManager.isMaximized();
       if (!maximized && !await windowManager.isMinimized()) {
         _normalPosition = await windowManager.getPosition();
         _normalSize = await windowManager.getSize();
       }
-      await stateFile.parent.create(recursive: true);
-      await stateFile.writeAsString(
+      final file = stateFile;
+      final temporary = File('${file.path}.$pid.tmp');
+      final stored = appearance ?? _savedAppearance;
+      await file.parent.create(recursive: true);
+      await temporary.writeAsString(
         jsonEncode({
-          'theme': theme.name,
+          'theme': stored.mode.name,
+          if (stored.accent case final accent?) 'themeAccent': _formatHexColor(accent),
           'maximized': maximized,
           'x': _normalPosition?.dx,
           'y': _normalPosition?.dy,
           'width': _normalSize?.width,
           'height': _normalSize?.height,
         }),
+        flush: true,
       );
-    } on Exception {
-      // Window bounds are optional.
-    }
+      await temporary.rename(file.path);
+      _savedAppearance = stored;
+    });
+    _windowSave = save.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return save;
   }
 
   @override
@@ -582,14 +620,9 @@ class SubtitleApp extends StatelessWidget {
 
   ThemeData _theme(Brightness brightness, String name) {
     final colors = object(object(state.initial['themeOverrides'])[name]);
-    Color? parse(String key) {
-      final value = colors[key].toString().replaceFirst('#', '');
-      if (value.length != 6) return null;
-      final rgb = int.tryParse(value, radix: 16);
-      return rgb == null ? null : Color(0xff000000 | rgb);
-    }
+    Color? parse(String key) => _parseHexColor(colors[key]);
 
-    final scheme =
+    var scheme =
         ColorScheme.fromSeed(
           seedColor: parse('accent') ?? const Color(0xff326450),
           brightness: brightness,
@@ -601,6 +634,20 @@ class SubtitleApp extends StatelessWidget {
           outlineVariant: parse('border'),
           error: parse('danger'),
         );
+    if (state.appearance.accent case final accent?) {
+      final custom = ColorScheme.fromSeed(seedColor: accent, brightness: brightness);
+      scheme = scheme.copyWith(
+        primary: custom.primary,
+        onPrimary: custom.onPrimary,
+        primaryContainer: custom.primaryContainer,
+        onPrimaryContainer: custom.onPrimaryContainer,
+        inversePrimary: custom.inversePrimary,
+        secondary: custom.secondary,
+        onSecondary: custom.onSecondary,
+        secondaryContainer: custom.secondaryContainer,
+        onSecondaryContainer: custom.onSecondaryContainer,
+      );
+    }
     return ThemeData(
       colorScheme: scheme,
       useMaterial3: true,
@@ -624,7 +671,7 @@ class SubtitleApp extends StatelessWidget {
       scaffoldMessengerKey: state.messenger,
       theme: _theme(Brightness.light, 'light'),
       darkTheme: _theme(Brightness.dark, 'dark'),
-      themeMode: state.theme,
+      themeMode: state.appearance.mode,
       themeAnimationDuration:
           WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.disableAnimations
           ? Duration.zero

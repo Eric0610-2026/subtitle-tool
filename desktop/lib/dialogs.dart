@@ -142,6 +142,14 @@ class _SettingsDialogState extends State<SettingsDialog> {
     super.dispose();
   }
 
+  Future<void> _showAppearance() async {
+    try {
+      await showMotionDialog(context, _AppearanceDialog(state: state), liveTheme: true);
+    } finally {
+      state.previewAppearance(null);
+    }
+  }
+
   Future<void> _save(bool permanent) async {
     final batch = _values['send_all'] == true
         ? state.settings['translation_batch_size']
@@ -255,6 +263,12 @@ class _SettingsDialogState extends State<SettingsDialog> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          PressButton(
+            '外观',
+            icon: Icons.palette_outlined,
+            action: _saving ? null : () => unawaited(_showAppearance()),
+          ),
+          const Divider(height: 20),
           Text('语音识别', style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: 11),
           _folder('model_dir', '模型目录'),
@@ -326,6 +340,152 @@ class _SettingsDialogState extends State<SettingsDialog> {
       PressButton('本次有效', action: _saving ? null : () => unawaited(_save(false))),
       PressButton('永久保存', filled: true, action: _saving ? null : () => unawaited(_save(true))),
     ],
+  );
+}
+
+class _AppearanceDialog extends StatefulWidget {
+  const _AppearanceDialog({required this.state});
+  final DesktopState state;
+
+  @override
+  State<_AppearanceDialog> createState() => _AppearanceDialogState();
+}
+
+class _AppearanceDialogState extends State<_AppearanceDialog> {
+  static const _presets = {
+    '森林绿': Color(0xff326450),
+    '海蓝': Color(0xff2563eb),
+    '紫罗兰': Color(0xff7c3aed),
+    '玫红': Color(0xffbe185d),
+    '橘色': Color(0xffc2410c),
+    '青绿': Color(0xff0f766e),
+  };
+
+  late _Appearance _draft = widget.state.appearance;
+  late final _hex = TextEditingController(
+    text: _draft.accent == null ? '' : _formatHexColor(_draft.accent!),
+  );
+  bool _saving = false;
+  String? _error;
+
+  bool get _invalidHex => _hex.text.trim().isNotEmpty && _parseHexColor(_hex.text) == null;
+
+  @override
+  void dispose() {
+    _hex.dispose();
+    super.dispose();
+  }
+
+  void _preview(_Appearance value) {
+    setState(() {
+      _draft = value;
+      _error = null;
+    });
+    widget.state.previewAppearance(value);
+  }
+
+  void _selectAccent(Color? color) {
+    final text = color == null ? '' : _formatHexColor(color);
+    _hex.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    _preview((mode: _draft.mode, accent: color));
+  }
+
+  void _changeHex(String value) {
+    final color = _parseHexColor(value);
+    if (color != null || value.trim().isEmpty) {
+      _preview((mode: _draft.mode, accent: color));
+    } else {
+      setState(() => _error = null);
+    }
+  }
+
+  Future<void> _save() async {
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await widget.state.saveAppearance(_draft);
+      if (mounted) Navigator.pop(context);
+    } on Exception {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _error = '无法保存外观设置，请重试。';
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+    canPop: !_saving,
+    child: DialogFrame(
+      title: '外观',
+      width: 440,
+      dismiss: !_saving,
+      body: SingleChildScrollView(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _SelectMenu<ThemeMode>(
+              value: _draft.mode,
+              label: '界面模式',
+              options: const {
+                ThemeMode.system: '跟随系统',
+                ThemeMode.light: '浅色',
+                ThemeMode.dark: '深色',
+              },
+              onChanged: (mode) {
+                if (!_saving) _preview((mode: mode, accent: _draft.accent));
+              },
+            ),
+            const SizedBox(height: 18),
+            Text('主题色', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                for (final preset in _presets.entries)
+                  ChoiceChip(
+                    label: Text(preset.key),
+                    avatar: CircleAvatar(backgroundColor: preset.value, radius: 8),
+                    selected: _draft.accent == preset.value,
+                    onSelected: _saving ? null : (_) => _selectAccent(preset.value),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _hex,
+              enabled: !_saving,
+              onChanged: _changeHex,
+              decoration: InputDecoration(
+                labelText: 'HEX 色值',
+                hintText: '#326450',
+                helperText: '留空使用默认配色',
+                errorText: _invalidHex ? '请输入 6 位十六进制色值（# 可省略）' : null,
+              ),
+            ),
+            if (_error case final error?)
+              Text(error, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+          ],
+        ),
+      ),
+      actions: [
+        PressButton('恢复默认', quiet: true, action: _saving ? null : () => _selectAccent(null)),
+        PressButton('取消', action: _saving ? null : () => Navigator.pop(context)),
+        PressButton(
+          '保存',
+          filled: true,
+          action: _saving || _invalidHex ? null : () => unawaited(_save()),
+        ),
+      ],
+    ),
   );
 }
 

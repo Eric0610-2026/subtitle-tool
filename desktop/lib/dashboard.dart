@@ -41,11 +41,11 @@ Future<bool> ask(BuildContext context, String title, [String? detail]) async =>
     ) ??
     false;
 
-Future<T?> showMotionDialog<T>(BuildContext context, Widget dialog) {
+Future<T?> showMotionDialog<T>(BuildContext context, Widget dialog, {bool liveTheme = false}) {
   final theme = Theme.of(context);
   return Navigator.of(context, rootNavigator: true).push<T>(
     RawDialogRoute(
-      pageBuilder: (context, _, _) => Theme(data: theme, child: dialog),
+      pageBuilder: (context, _, _) => liveTheme ? dialog : Theme(data: theme, child: dialog),
       barrierDismissible: false,
       barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
       barrierColor: theme.colorScheme.scrim.withValues(alpha: .43),
@@ -439,21 +439,14 @@ class _DashboardState extends State<Dashboard> {
                   ),
                   const Text('AI 翻译'),
                   const SizedBox(width: 16),
-                  _SelectMenu<ThemeMode>(
-                    value: state.theme,
-                    width: 113,
-                    onChanged: (value) => unawaited(state.changeTheme(value)),
-                    options: const {
-                      ThemeMode.system: '跟随系统',
-                      ThemeMode.light: '浅色',
-                      ThemeMode.dark: '深色',
-                    },
-                  ),
-                  const SizedBox(width: 12),
                   PressButton(
                     '更多设置',
                     icon: Icons.settings_outlined,
-                    action: state.idle ? () => _dialog(SettingsDialog(state: state)) : null,
+                    action: state.idle
+                        ? () => unawaited(
+                            showMotionDialog(context, SettingsDialog(state: state), liveTheme: true),
+                          )
+                        : null,
                   ),
                 ],
               ),
@@ -502,7 +495,7 @@ class _DashboardState extends State<Dashboard> {
                     ),
                     const SizedBox(height: 12),
                     SizedBox(
-                      height: size.maxHeight < 650 ? 170 : 194,
+                      height: size.maxHeight < 650 ? 220 : 226,
                       child: Row(
                         children: [
                           Expanded(child: _progress()),
@@ -926,7 +919,7 @@ class _DashboardState extends State<Dashboard> {
       ),
     ],
     body: SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(13, 7, 13, 6),
+      padding: const EdgeInsets.fromLTRB(13, 12, 13, 10),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -936,14 +929,14 @@ class _DashboardState extends State<Dashboard> {
             state.overallDetail,
             animate: state.overall > 0 && !{'有失败', '已停止'}.contains(state.status),
           ),
-          const SizedBox(height: 7),
+          const SizedBox(height: 14),
           _meter(
             state.stage,
             state.stagePercent,
             state.stageDetail,
             animate: state.showStageMotion,
           ),
-          const SizedBox(height: 5),
+          const SizedBox(height: 10),
           Text(state.counter, style: Theme.of(context).textTheme.labelSmall),
         ],
       ),
@@ -954,17 +947,18 @@ class _DashboardState extends State<Dashboard> {
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
       Row(children: [Text(label), const Spacer(), Text('$pct%')]),
-      const SizedBox(height: 3),
+      const SizedBox(height: 6),
       TweenAnimationBuilder<double>(
         tween: Tween(end: pct / 100),
         duration: motion(context, animate ? 190 : 0),
         curve: easeOut,
         builder: (_, value, _) => LinearProgressIndicator(
           value: value,
-          minHeight: 5,
+          minHeight: 6,
           borderRadius: BorderRadius.circular(5),
         ),
       ),
+      const SizedBox(height: 4),
       Tooltip(
         message: detail,
         child: Text(
