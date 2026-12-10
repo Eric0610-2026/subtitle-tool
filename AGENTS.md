@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-- `electron/` contains the desktop interface and Windows integration. `subtitle_app/electron_backend.py` connects it to the Python processing modules.
+- `desktop/` contains the Flutter interface and Windows integration. `subtitle_app/desktop_backend.py` serves the desktop protocol.
 - `pipeline.py` coordinates transcription (`transcriber.py`), translation (`translation.py`, `translator.py`), and media processing (`muxer.py`). `local_service.py` manages local inference.
 - `tools/tests/` contains unittest suites. `tools/requirements.txt` lists Python backend dependencies. `subtitle_app/icon.ico` is the application icon.
 - `models/`, `cache/`, and `logs/` hold local runtime data. See `README.md` and `docs/` for installation and maintenance instructions.
@@ -13,15 +13,16 @@ Run from the repository root in Windows PowerShell:
 
 ```powershell
 python -m pip install -r tools/requirements.txt
-npm ci
-npx install-electron
-npm start
+Push-Location desktop
+flutter pub get
+flutter analyze
+Pop-Location
 python -m unittest discover -s tools/tests
 python -m unittest tools.tests.test_translator
 git diff --check
 ```
 
-The root Windows launcher starts the installed Electron executable. Rebuild it with `tools/build-launcher.ps1` when the launcher source changes. Actual media processing requires the tools and models described in README.
+Run `flutter build windows --release` from `desktop/` before using the root Windows launcher. Rebuild the launcher with `tools/build-launcher.ps1` when its source changes. Actual media processing requires the tools and models described in README.
 
 ## Coding Style & Naming Conventions
 

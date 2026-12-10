@@ -1,0 +1,159 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:path/path.dart' as p;
+
+typedef Json = Map<String, dynamic>;
+
+Json object(dynamic value) => value is Map ? Map<String, dynamic>.from(value) : {};
+
+List<dynamic> array(dynamic value) => value is List ? value : const [];
+
+class Backend {
+  Backend(this.root);
+
+  final String root;
+  final events = StreamController<Json>.broadcast();
+  final _pending = <int, Completer<dynamic>>{};
+  Process? _process;
+  ServerSocket? _server;
+  int _nextId = 0;
+  bool _closing = false;
+  String _stderr = '';
+
+  static String findRoot() {
+    final supplied = Platform.environment['SUBTITLE_TOOL_ROOT'];
+    for (final start in [
+      if (supplied != null) supplied,
+      Directory.current.path,
+      p.dirname(Platform.resolvedExecutable),
+    ]) {
+      var dir = Directory(p.absolute(start));
+      while (true) {
+        if (File(p.join(dir.path, 'subtitle_app', 'desktop_backend.py')).existsSync()) {
+          return dir.path;
+        }
+        if (dir.parent.path == dir.path) break;
+        dir = dir.parent;
+      }
+    }
+    throw StateError('找不到字幕工具项目目录。请在项目目录内启动。');
+  }
+
+  Future<Json> start() async {
+    final venv = p.join(root, '.venv', 'Scripts', 'python.exe');
+    final process = await Process.start(
+      File(venv).existsSync() ? venv : 'python.exe',
+      ['-u', '-m', 'subtitle_app.desktop_backend'],
+      workingDirectory: root,
+      environment: {'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8'},
+    );
+    _process = process;
+    const utf8Lines = Utf8Decoder(allowMalformed: true);
+    final stdout = process.stdout
+        .transform(utf8Lines)
+        .transform(const LineSplitter())
+        .listen(_receive);
+    final stderr = process.stderr.transform(utf8Lines).listen((value) {
+      _stderr += value;
+      if (_stderr.length > 6000) _stderr = _stderr.substring(_stderr.length - 6000);
+    });
+    var exitCode = 0;
+    unawaited(
+      Future.wait<void>([
+        process.exitCode.then((code) => exitCode = code),
+        stdout.asFuture<void>(),
+        stderr.asFuture<void>(),
+      ]).then((_) {
+        _process = null;
+        final detail = _stderr.trim().isEmpty ? '退出代码 $exitCode' : _stderr.trim();
+        for (final pending in _pending.values) {
+          pending.completeError(StateError(detail));
+        }
+        _pending.clear();
+        if (!_closing) events.add({'type': 'backend_closed', 'message': detail});
+      }),
+    );
+    return object(await call('initial_state').timeout(const Duration(seconds: 30)));
+  }
+
+  void _receive(String line) {
+    Json message;
+    try {
+      message = object(jsonDecode(line));
+    } on FormatException {
+      return;
+    }
+    if (message['event'] is Map) {
+      events.add(object(message['event']));
+      return;
+    }
+    final pending = _pending.remove(message['id']);
+    if (pending == null) return;
+    if (message.containsKey('error')) {
+      pending.completeError(Exception(message['error']));
+    } else {
+      pending.complete(message['result']);
+    }
+  }
+
+  Future<dynamic> call(String command, [List<dynamic> args = const []]) async {
+    final process = _process;
+    if (process == null || _closing) throw StateError('字幕处理后端已退出');
+    final id = ++_nextId;
+    final reply = _pending[id] = Completer<dynamic>();
+    try {
+      process.stdin.writeln(jsonEncode({'id': id, 'command': command, 'args': args}));
+    } catch (_) {
+      _pending.remove(id);
+      rethrow;
+    }
+    return reply.future;
+  }
+
+  Future<void> listenForHandoffs(int port, Future<void> Function() showWindow) async {
+    _server = await ServerSocket.bind(InternetAddress.loopbackIPv4, port);
+    _server!.listen((socket) async {
+      final bytes = <int>[];
+      Json result;
+      try {
+        final line = await socket
+            .timeout(const Duration(seconds: 5))
+            .map((chunk) {
+              if (bytes.length + chunk.length > 65536) throw const FormatException('请求过大');
+              bytes.addAll(chunk);
+              return bytes.indexOf(10);
+            })
+            .firstWhere((end) => end >= 0);
+        result = object(await call('handoff', [utf8.decode(bytes.sublist(0, line))]));
+        if (result['ok'] == true) await showWindow();
+      } catch (error) {
+        result = {'ok': false, 'error': error.toString()};
+      }
+      try {
+        socket.writeln(jsonEncode(result));
+        await socket.flush();
+      } on SocketException {
+        // The sender may already have disconnected.
+      } finally {
+        socket.destroy();
+      }
+    });
+  }
+
+  Future<void> close() async {
+    if (_closing) return;
+    _closing = true;
+    await _server?.close();
+    final process = _process;
+    if (process == null) return;
+    try {
+      process.stdin.writeln(jsonEncode({'command': 'shutdown'}));
+      await process.stdin.close();
+      await process.exitCode;
+    } on Exception {
+      process.kill();
+    }
+  }
+}

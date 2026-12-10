@@ -1,0 +1,1055 @@
+part of 'main.dart';
+
+const srtType = XTypeGroup(label: 'SRT 字幕', extensions: ['srt']);
+const logType = XTypeGroup(label: '文本文件', extensions: ['txt']);
+String basename(String value) => p.basename(value);
+
+Future<List<String>> pickMedia(DesktopState state, {bool video = false, bool multi = true}) async {
+  final groups = [
+    XTypeGroup(
+      label: video ? '视频' : '视频和音频',
+      extensions: state.extensions(video ? 'videos' : 'media'),
+    ),
+  ];
+  final directory = state.directory.text.trim();
+  if (multi) {
+    return (await openFiles(
+      acceptedTypeGroups: groups,
+      initialDirectory: directory.isEmpty ? null : directory,
+    )).map((file) => file.path).toList();
+  }
+  final file = await openFile(
+    acceptedTypeGroups: groups,
+    initialDirectory: directory.isEmpty ? null : directory,
+  );
+  return [if (file != null) file.path];
+}
+
+Future<bool> ask(BuildContext context, String title, [String? detail]) async =>
+    await showMotionDialog<bool>(
+      context,
+      Builder(
+        builder: (dialog) => AlertDialog(
+          title: Text(title),
+          content: detail == null ? null : Text(detail),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dialog, false), child: const Text('取消')),
+            FilledButton(onPressed: () => Navigator.pop(dialog, true), child: const Text('确定')),
+          ],
+        ),
+      ),
+    ) ??
+    false;
+
+Future<T?> showMotionDialog<T>(BuildContext context, Widget dialog) {
+  final theme = Theme.of(context);
+  return Navigator.of(context, rootNavigator: true).push<T>(
+    RawDialogRoute(
+      pageBuilder: (context, _, _) => Theme(data: theme, child: dialog),
+      barrierDismissible: false,
+      barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
+      barrierColor: theme.colorScheme.scrim.withValues(alpha: .43),
+      transitionDuration: motion(context, 215),
+      transitionBuilder: (context, animation, _, child) {
+        final curve = animation.drive(CurveTween(curve: easeOut));
+        return FadeTransition(
+          opacity: curve,
+          child: SlideTransition(
+            position: Tween(begin: const Offset(0, .018), end: Offset.zero).animate(curve),
+            child: ScaleTransition(scale: Tween(begin: .98, end: 1.0).animate(curve), child: child),
+          ),
+        );
+      },
+    ),
+  );
+}
+
+class PressButton extends StatefulWidget {
+  const PressButton(
+    this.label, {
+    super.key,
+    this.action,
+    this.icon,
+    this.filled = false,
+    this.quiet = false,
+  });
+  final String label;
+  final VoidCallback? action;
+  final IconData? icon;
+  final bool filled, quiet;
+
+  @override
+  State<PressButton> createState() => _PressButtonState();
+}
+
+class _PressButtonState extends State<PressButton> {
+  bool pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = widget.icon == null
+        ? Text(widget.label)
+        : Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [Icon(widget.icon, size: 16), const SizedBox(width: 7), Text(widget.label)],
+          );
+    return Listener(
+      onPointerDown: widget.action == null ? null : (_) => setState(() => pressed = true),
+      onPointerUp: (_) => setState(() => pressed = false),
+      onPointerCancel: (_) => setState(() => pressed = false),
+      child: AnimatedScale(
+        duration: motion(context, 115),
+        curve: easeOut,
+        scale: pressed && widget.action != null && !MediaQuery.disableAnimationsOf(context)
+            ? .97
+            : 1,
+        child: widget.filled
+            ? FilledButton(onPressed: widget.action, child: label)
+            : widget.quiet
+            ? TextButton(onPressed: widget.action, child: label)
+            : FilledButton.tonal(onPressed: widget.action, child: label),
+      ),
+    );
+  }
+}
+
+class _SelectMenu<T> extends StatefulWidget {
+  const _SelectMenu({
+    required this.value,
+    required this.options,
+    required this.onChanged,
+    this.label,
+    this.width,
+  });
+
+  final T? value;
+  final Map<T, String> options;
+  final ValueChanged<T> onChanged;
+  final String? label;
+  final double? width;
+
+  @override
+  State<_SelectMenu<T>> createState() => _SelectMenuState<T>();
+}
+
+class _SelectMenuState<T> extends State<_SelectMenu<T>> {
+  final _focus = FocusNode();
+
+  @override
+  void dispose() {
+    _focus.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final label = widget.label;
+    return SizedBox(
+      width: widget.width ?? double.infinity,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final menuWidth = constraints.maxWidth.clamp(148.0, 300.0).toDouble();
+          return MenuAnchor(
+            animated: !MediaQuery.disableAnimationsOf(context),
+            childFocusNode: _focus,
+            semanticLabel: label,
+            alignmentOffset: const Offset(0, 5),
+            clipBehavior: Clip.antiAlias,
+            crossAxisUnconstrained: false,
+            style: MenuStyle(
+              alignment: AlignmentDirectional.bottomStart,
+              backgroundColor: WidgetStatePropertyAll(colors.surfaceContainerHigh),
+              surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
+              shadowColor: WidgetStatePropertyAll(colors.shadow.withValues(alpha: .24)),
+              elevation: const WidgetStatePropertyAll(6),
+              padding: const WidgetStatePropertyAll(EdgeInsets.all(5)),
+              minimumSize: WidgetStatePropertyAll(Size(menuWidth, 0)),
+              maximumSize: WidgetStatePropertyAll(Size(menuWidth, 306)),
+              shape: WidgetStatePropertyAll(
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(13)),
+              ),
+              side: WidgetStatePropertyAll(BorderSide(color: colors.outlineVariant)),
+              visualDensity: VisualDensity.standard,
+            ),
+            menuChildren: [
+              for (final entry in widget.options.entries)
+                MenuItemButton(
+                  style: ButtonStyle(
+                    foregroundColor: WidgetStatePropertyAll(
+                      entry.key == widget.value ? colors.onSecondaryContainer : colors.onSurface,
+                    ),
+                    backgroundColor: WidgetStatePropertyAll(
+                      entry.key == widget.value ? colors.secondaryContainer : Colors.transparent,
+                    ),
+                    minimumSize: WidgetStatePropertyAll(Size(menuWidth - 10, 35)),
+                    padding: const WidgetStatePropertyAll(EdgeInsets.symmetric(horizontal: 10)),
+                    shape: WidgetStatePropertyAll(
+                      RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                    ),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    visualDensity: VisualDensity.standard,
+                  ),
+                  trailingIcon: entry.key == widget.value
+                      ? const Icon(Icons.check_rounded, size: 16)
+                      : null,
+                  onPressed: () => widget.onChanged(entry.key),
+                  child: Semantics(
+                    selected: entry.key == widget.value,
+                    child: Text(entry.value, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  ),
+                ),
+            ],
+            builder: (context, controller, _) => OutlinedButton(
+              focusNode: _focus,
+              style: OutlinedButton.styleFrom(
+                foregroundColor: colors.onSurface,
+                backgroundColor: colors.surfaceContainerLow,
+                minimumSize: Size.fromHeight(label == null ? 35 : 48),
+                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+                side: BorderSide(color: colors.outlineVariant),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                visualDensity: VisualDensity.standard,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              onPressed: () => controller.isOpen ? controller.close() : controller.open(),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (label != null)
+                          Text(
+                            label,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                        Text(
+                          widget.options[widget.value] ?? '请选择',
+                          style: theme.textTheme.bodyMedium,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Icon(Icons.expand_more_rounded, size: 18, color: colors.onSurfaceVariant),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class Panel extends StatelessWidget {
+  const Panel({
+    super.key,
+    required this.title,
+    this.hint,
+    this.actions = const [],
+    required this.body,
+    this.footer,
+  });
+  final String title;
+  final String? hint;
+  final List<Widget> actions;
+  final Widget body;
+  final Widget? footer;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      margin: EdgeInsets.zero,
+      color: theme.colorScheme.surfaceContainerLow,
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(19),
+        side: BorderSide(color: theme.colorScheme.outlineVariant.withValues(alpha: .55)),
+      ),
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(15, 8, 10, 8),
+            child: Row(
+              children: [
+                Text(
+                  title,
+                  style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                ),
+                if (hint case final label? when label.isNotEmpty) ...[
+                  const SizedBox(width: 7),
+                  Flexible(
+                    child: Text(
+                      label,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall,
+                    ),
+                  ),
+                ],
+                const Spacer(),
+                ...actions,
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Expanded(child: body),
+          if (footer != null) ...[
+            const Divider(height: 1),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              child: footer,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class Dashboard extends StatefulWidget {
+  const Dashboard({super.key, required this.state});
+  final DesktopState state;
+  @override
+  State<Dashboard> createState() => _DashboardState();
+}
+
+class _DashboardState extends State<Dashboard> {
+  DesktopState get state => widget.state;
+  final _previewScroll = ScrollController();
+  final _logScroll = ScrollController();
+  Json? _latestLog;
+  bool _queueHover = false, _previewHover = false;
+  String _lastPreviewFile = '';
+
+  @override
+  void dispose() {
+    _previewScroll.dispose();
+    _logScroll.dispose();
+    super.dispose();
+  }
+
+  Future<void> _directory({bool browse = false, bool useDefault = false}) async {
+    final current = state.directory.text.trim();
+    final path = useDefault
+        ? (state.settings['default_video_dir'] as String? ?? '')
+        : browse
+        ? await getDirectoryPath(initialDirectory: current.isEmpty ? null : current)
+        : current;
+    if (path == null || path.isEmpty) return;
+    state.directory.text = path;
+    await state.addPaths([path]);
+  }
+
+  void _pickSrt() => unawaited(
+    state.run(() async {
+      final file = await openFile(
+        acceptedTypeGroups: [srtType],
+        initialDirectory: state.directory.text.isEmpty ? null : state.directory.text,
+      );
+      if (file != null) await state.openPreview(file.path);
+    }),
+  );
+
+  Future<void> _reveal() async {
+    final path = state.output;
+    if (path == null || !p.isAbsolute(path)) return;
+    final exists = FileSystemEntity.typeSync(path) != FileSystemEntityType.notFound;
+    await Process.start(
+      'explorer.exe',
+      exists ? ['/select,', path] : [p.dirname(path)],
+      mode: ProcessStartMode.detached,
+    );
+  }
+
+  Future<void> _exportLogs() async {
+    final date = DateTime.now().toIso8601String().substring(0, 10);
+    final location = await getSaveLocation(
+      suggestedName: 'subtitle-log-$date.txt',
+      acceptedTypeGroups: [logType],
+    );
+    if (location == null) return;
+    await File(location.path).writeAsString(
+      state.logs
+          .map(
+            (entry) =>
+                '${entry['time']} [${entry['level']}] ${entry['message']}${entry['trace'] == '' ? '' : '\n${entry['trace']}'}',
+          )
+          .join('\n'),
+    );
+    state.toast('日志已导出');
+  }
+
+  VoidCallback _run(Future<void> Function() callback) =>
+      () => unawaited(state.run(callback));
+
+  void _dialog(Widget child) => unawaited(showMotionDialog(context, child));
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    if (_lastPreviewFile != state.preview.file) {
+      _lastPreviewFile = state.preview.file;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_previewScroll.hasClients) _previewScroll.jumpTo(0);
+      });
+    }
+    return Scaffold(
+      backgroundColor: scheme.surface,
+      body: LayoutBuilder(
+        builder: (context, size) => Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 10, 20, 8),
+              child: Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(9),
+                    decoration: BoxDecoration(
+                      color: scheme.primaryContainer,
+                      borderRadius: BorderRadius.circular(13),
+                    ),
+                    child: Icon(
+                      Icons.subtitles_outlined,
+                      color: scheme.onPrimaryContainer,
+                      size: 21,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Text(
+                    title,
+                    style: Theme.of(context).textTheme.titleLarge
+                        ?.copyWith(fontWeight: FontWeight.w700),
+                  ),
+                  const Spacer(),
+                  Checkbox(
+                    value: state.translate,
+                    onChanged: state.idle
+                        ? (value) => setState(() => state.translate = value!)
+                        : null,
+                  ),
+                  const Text('AI 翻译'),
+                  const SizedBox(width: 16),
+                  _SelectMenu<ThemeMode>(
+                    value: state.theme,
+                    width: 113,
+                    onChanged: (value) => unawaited(state.changeTheme(value)),
+                    options: const {
+                      ThemeMode.system: '跟随系统',
+                      ThemeMode.light: '浅色',
+                      ThemeMode.dark: '深色',
+                    },
+                  ),
+                  const SizedBox(width: 12),
+                  PressButton(
+                    '更多设置',
+                    icon: Icons.settings_outlined,
+                    action: state.idle ? () => _dialog(SettingsDialog(state: state)) : null,
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 3, 20, 12),
+              child: Row(
+                children: [
+                  const Text('视频目录'),
+                  const SizedBox(width: 11),
+                  Expanded(
+                    child: TextField(
+                      controller: state.directory,
+                      enabled: state.ready,
+                      onSubmitted: (_) => unawaited(state.run(_directory)),
+                      decoration: const InputDecoration(hintText: '选择目录，或输入路径后按回车'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  PressButton(
+                    '浏览',
+                    action: state.ready ? _run(() => _directory(browse: true)) : null,
+                  ),
+                  PressButton(
+                    '默认目录',
+                    quiet: true,
+                    action: state.ready ? _run(() => _directory(useDefault: true)) : null,
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                child: Column(
+                  children: [
+                    Expanded(
+                      flex: 3,
+                      child: Row(
+                        children: [
+                          Expanded(child: _queue()),
+                          const SizedBox(width: 12),
+                          Expanded(child: _preview()),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      height: size.maxHeight < 650 ? 170 : 194,
+                      child: Row(
+                        children: [
+                          Expanded(child: _progress()),
+                          const SizedBox(width: 12),
+                          Expanded(child: _logs()),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 8, 20, 10),
+              child: Row(
+                children: [
+                  PressButton(
+                    '开始处理',
+                    icon: Icons.play_arrow_rounded,
+                    filled: true,
+                    action: state.idle && _hasJobs
+                        ? _run(() async {
+                            await state.call('start_processing', [state.translate, false]);
+                          })
+                        : null,
+                  ),
+                  const SizedBox(width: 6),
+                  PressButton(
+                    '停止',
+                    quiet: true,
+                    action: state.ready && state.busy != null ? _run(_stop) : null,
+                  ),
+                  PressButton(
+                    '重试',
+                    quiet: true,
+                    action: state.idle && _hasJobs
+                        ? _run(() async {
+                            await state.call('start_processing', [state.translate, true]);
+                          })
+                        : null,
+                  ),
+                  const Spacer(),
+                  PressButton(
+                    '本地模型管理',
+                    quiet: true,
+                    action: state.ready ? () => _dialog(ModelsDialog(state: state)) : null,
+                  ),
+                  PressButton(
+                    '嵌入字幕',
+                    quiet: true,
+                    action: state.idle
+                        ? () => _dialog(MediaDialog(state: state, embed: true))
+                        : null,
+                  ),
+                  PressButton(
+                    '提取字幕',
+                    quiet: true,
+                    action: state.idle
+                        ? () => _dialog(MediaDialog(state: state, embed: false))
+                        : null,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  bool get _hasJobs => state.jobs.any((job) => job['ignored'] != true);
+
+  Future<void> _stop() async {
+    if (await ask(context, '停止当前任务？', '已写入的检查点会保留。')) await state.call('stop');
+  }
+
+  Widget _drop(bool queue, Widget child) {
+    final scheme = Theme.of(context).colorScheme;
+    final hovered = queue ? _queueHover : _previewHover;
+    return DropTarget(
+      onDragEntered: (_) {
+        if (state.ready)
+          setState(() {
+            if (queue)
+              _queueHover = true;
+            else
+              _previewHover = true;
+          });
+      },
+      onDragExited: (_) => setState(() {
+        if (queue)
+          _queueHover = false;
+        else
+          _previewHover = false;
+      }),
+      onDragDone: (details) {
+        setState(() {
+          if (queue)
+            _queueHover = false;
+          else
+            _previewHover = false;
+        });
+        if (!state.ready) return;
+        final paths = details.files.map((file) => file.path).toList();
+        if (queue) {
+          unawaited(state.run(() => state.addPaths(paths, checkDone: false)));
+        } else if (state.idle) {
+          final path = paths.where((path) => p.extension(path).toLowerCase() == '.srt').firstOrNull;
+          if (path != null) unawaited(state.run(() => state.openPreview(path)));
+        }
+      },
+      child: AnimatedContainer(
+        duration: motion(context, 145),
+        foregroundDecoration: BoxDecoration(
+          color: hovered ? scheme.primary.withValues(alpha: .07) : Colors.transparent,
+          border: Border.all(width: 2, color: hovered ? scheme.primary : Colors.transparent),
+          borderRadius: BorderRadius.circular(19),
+        ),
+        child: child,
+      ),
+    );
+  }
+
+  Widget _queue() => _drop(
+    true,
+    Panel(
+      title: '待处理文件',
+      hint: '${state.jobs.length} 个',
+      actions: [
+        PressButton(
+          '添加文件',
+          icon: Icons.add,
+          action: state.ready ? _run(() async => state.addPaths(await pickMedia(state))) : null,
+        ),
+        PressButton(
+          '添加文件夹',
+          quiet: true,
+          action: state.ready ? _run(() => _directory(browse: true)) : null,
+        ),
+      ],
+      body: state.jobs.isEmpty
+          ? const _Empty(
+              icon: Icons.upload_file_rounded,
+              title: '拖入视频、音频或文件夹',
+              detail: '拖动列表右侧手柄可调整顺序',
+            )
+          : ReorderableListView.builder(
+              scrollController: state.queueScroll,
+              buildDefaultDragHandles: false,
+              itemCount: state.jobs.length,
+              onReorderItem: (oldIndex, newIndex) {
+                if (!state.ready) return;
+                final order = state.jobs.map((job) => job['path'] as String).toList();
+                final item = order.removeAt(oldIndex);
+                order.insert(newIndex, item);
+                unawaited(
+                  state.run(() async {
+                    await state.call('change_queue', ['reorder', order]);
+                  }),
+                );
+              },
+              itemBuilder: (context, index) {
+                final job = state.jobs[index];
+                final path = job['path'] as String;
+                final ignored = job['ignored'] == true;
+                final active = job['active'] == true;
+                return _QueueRow(
+                  key: ValueKey(path),
+                  child: ListTile(
+                    dense: true,
+                    selected: state.selected.contains(path),
+                    selectedTileColor: Theme.of(context).colorScheme.secondaryContainer,
+                    leading: Checkbox(
+                      value: state.selected.contains(path),
+                      onChanged: state.ready
+                          ? (value) => setState(() {
+                              if (value!) {
+                                state.selected.add(path);
+                              } else {
+                                state.selected.remove(path);
+                              }
+                            })
+                          : null,
+                    ),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 7),
+                    title: Tooltip(
+                      message: path,
+                      child: Text(
+                        job['name'].toString(),
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(decoration: ignored ? TextDecoration.lineThrough : null),
+                      ),
+                    ),
+                    subtitle: Text(
+                      active
+                          ? '处理中'
+                          : ignored
+                          ? '已忽略'
+                          : "${job['audio'] == true ? '音频' : '视频'} · ${job['size']}",
+                    ),
+                    trailing: ReorderableDragStartListener(
+                      index: index,
+                      enabled: state.ready,
+                      child: const Padding(
+                        padding: EdgeInsets.all(7),
+                        child: Icon(Icons.drag_handle, size: 18),
+                      ),
+                    ),
+                    onTap: !state.ready
+                        ? null
+                        : () {
+                            setState(() {
+                              state.selected
+                                ..clear()
+                                ..add(path);
+                            });
+                            if (state.idle)
+                              unawaited(state.run(() => state.openPreview(path, media: true)));
+                          },
+                  ),
+                );
+              },
+            ),
+      footer: Row(
+        children: [
+          PressButton(
+            '全选',
+            quiet: true,
+            action: state.ready && state.jobs.isNotEmpty
+                ? () => setState(() {
+                    if (state.selected.length == state.jobs.length) {
+                      state.selected.clear();
+                    } else {
+                      state.selected.addAll(state.jobs.map((job) => job['path'] as String));
+                    }
+                  })
+                : null,
+          ),
+          PressButton(
+            '切换忽略',
+            quiet: true,
+            action: state.canChangeQueue
+                ? _run(() async {
+                    await state.call('change_queue', ['ignore', state.selected.toList()]);
+                  })
+                : null,
+          ),
+          PressButton(
+            '移除',
+            quiet: true,
+            action: state.canChangeQueue
+                ? _run(() async {
+                    await state.call('change_queue', ['remove', state.selected.toList()]);
+                  })
+                : null,
+          ),
+          PressButton(
+            '清空',
+            quiet: true,
+            action: state.ready && state.jobs.any((job) => job['active'] != true)
+                ? _run(() async {
+                    if (await ask(context, '清空待处理队列？', '正在处理的文件会保留在队列中。')) {
+                      await state.call('change_queue', [
+                        'remove',
+                        state.jobs.map((job) => job['path']).toList(),
+                      ]);
+                    }
+                  })
+                : null,
+          ),
+          const Spacer(),
+          if (state.selected.isNotEmpty) Text('选中 ${state.selected.length} 项'),
+        ],
+      ),
+    ),
+  );
+
+  Widget _preview() {
+    final preview = state.preview;
+    final rows = preview.rows;
+    final canEdit = state.idle && preview.text.trim().isNotEmpty;
+    final filename = preview.path ?? preview.file;
+    return _drop(
+      false,
+      Panel(
+        title: '字幕预览',
+        hint: rows.isEmpty
+            ? null
+            : rows.length == 100
+            ? '前 100 段'
+            : '${rows.length} 段',
+        actions: [
+          PressButton('打开 SRT', quiet: true, action: state.idle ? _pickSrt : null),
+          PressButton(
+            '分页编辑',
+            quiet: true,
+            action: canEdit ? () => _dialog(EditorDialog(state: state, source: preview)) : null,
+          ),
+          PressButton(
+            '字幕质检',
+            quiet: true,
+            action: canEdit
+                ? () => _dialog(EditorDialog(state: state, source: preview, checkOnOpen: true))
+                : null,
+          ),
+        ],
+        body: AnimatedSwitcher(
+          duration: motion(context, 185),
+          child: rows.isEmpty
+              ? _Empty(
+                  key: ValueKey(state.previewMotion),
+                  icon: Icons.subtitles_outlined,
+                  title: '暂无字幕',
+                  detail: '选中队列文件，或打开、拖入 SRT 字幕',
+                )
+              : Column(
+                  key: ValueKey(state.previewMotion),
+                  children: [
+                    _subtitleRow(('#', '起止时间', '原文', '译文'), preview.paired, header: true),
+                    const Divider(height: 1),
+                    Expanded(
+                      child: ListView.separated(
+                        controller: _previewScroll,
+                        itemCount: rows.length,
+                        separatorBuilder: (_, _) => const Divider(height: 1),
+                        itemBuilder: (_, index) => _subtitleRow(rows[index], preview.paired),
+                      ),
+                    ),
+                  ],
+                ),
+        ),
+        footer: Row(
+          children: [
+            Expanded(
+              child: Tooltip(
+                message: filename,
+                child: Text(basename(filename), overflow: TextOverflow.ellipsis),
+              ),
+            ),
+            PressButton(
+              '时间偏移',
+              quiet: true,
+              action: canEdit
+                  ? _run(() async {
+                      final offset = await readOffset(context);
+                      if (offset == null) return;
+                      final result = object(
+                        await state.call('analyze', [preview.text, [], preview.paired, offset]),
+                      );
+                      setState(
+                        () => state.setPreview(
+                          PreviewData(
+                            text: result['text'] as String,
+                            path: preview.path,
+                            paired: preview.paired,
+                            file: preview.file,
+                          ),
+                          animate: true,
+                        ),
+                      );
+                    })
+                  : null,
+            ),
+            PressButton(
+              '保存字幕',
+              quiet: true,
+              action: canEdit
+                  ? _run(() async {
+                      final path = await state.saveSubtitle(preview.text, preview.path);
+                      if (path != null && mounted)
+                        setState(
+                          () => state.setPreview(
+                            PreviewData(
+                              text: preview.text,
+                              path: path,
+                              paired: preview.paired,
+                              fallback: preview.fallback,
+                            ),
+                          ),
+                        );
+                    })
+                  : null,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _subtitleRow((String, String, String, String) row, bool paired, {bool header = false}) {
+    final style = header
+        ? Theme.of(context).textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w700)
+        : Theme.of(context).textTheme.bodySmall;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(width: 30, child: Text(row.$1, style: style)),
+          SizedBox(width: 89, child: Text(row.$2, style: style)),
+          Expanded(child: SelectableText(row.$3, style: style)),
+          if (paired) ...[
+            const SizedBox(width: 9),
+            Expanded(child: SelectableText(row.$4, style: style)),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _progress() => Panel(
+    title: '处理进度',
+    actions: [
+      AnimatedSwitcher(
+        duration: motion(context, 155),
+        child: Chip(
+          key: ValueKey(state.status),
+          avatar: state.status == '完成' ? const Icon(Icons.check, size: 15) : null,
+          label: Text(state.status),
+        ),
+      ),
+    ],
+    body: SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(13, 7, 13, 6),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _meter(
+            '总进度',
+            state.overall,
+            state.overallDetail,
+            animate: state.overall > 0 && !{'有失败', '已停止'}.contains(state.status),
+          ),
+          const SizedBox(height: 7),
+          _meter(
+            state.stage,
+            state.stagePercent,
+            state.stageDetail,
+            animate: state.showStageMotion,
+          ),
+          const SizedBox(height: 5),
+          Text(state.counter, style: Theme.of(context).textTheme.labelSmall),
+        ],
+      ),
+    ),
+  );
+
+  Widget _meter(String label, int pct, String detail, {required bool animate}) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Row(children: [Text(label), const Spacer(), Text('$pct%')]),
+      const SizedBox(height: 3),
+      TweenAnimationBuilder<double>(
+        tween: Tween(end: pct / 100),
+        duration: motion(context, animate ? 190 : 0),
+        curve: easeOut,
+        builder: (_, value, _) => LinearProgressIndicator(
+          value: value,
+          minHeight: 5,
+          borderRadius: BorderRadius.circular(5),
+        ),
+      ),
+      Tooltip(
+        message: detail,
+        child: Text(
+          detail,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: Theme.of(context).textTheme.labelSmall,
+        ),
+      ),
+    ],
+  );
+
+  Widget _logs() {
+    final latest = state.logs.lastOrNull;
+    if (!identical(latest, _latestLog)) {
+      _latestLog = latest;
+      if (_logScroll.hasClients && _logScroll.position.extentAfter <= 24) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _logScroll.hasClients) {
+            _logScroll.jumpTo(_logScroll.position.maxScrollExtent);
+          }
+        });
+      }
+    }
+    return Panel(
+      title: '运行日志',
+      actions: [
+        PressButton('定位输出', quiet: true, action: state.output != null ? _run(_reveal) : null),
+        PressButton('导出日志', quiet: true, action: state.logs.isNotEmpty ? _run(_exportLogs) : null),
+      ],
+      body: ListView.builder(
+        controller: _logScroll,
+        padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
+        itemCount: state.logs.length,
+        itemBuilder: (context, index) {
+          final entry = state.logs[index];
+          final warning = entry['level'] != 'INFO';
+          final style = Theme.of(context).textTheme.bodySmall
+              ?.copyWith(color: warning ? Theme.of(context).colorScheme.error : null);
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 2),
+            child: Tooltip(
+              message: entry['trace'].toString(),
+              child: SelectableText("${entry['time']}  ${entry['message']}", style: style),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _QueueRow extends StatelessWidget {
+  const _QueueRow({super.key, required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => TweenAnimationBuilder<double>(
+    tween: Tween(begin: 0, end: 1),
+    duration: motion(context, 220),
+    curve: easeOut,
+    builder: (_, value, child) => Opacity(
+      opacity: value,
+      child: Transform.translate(offset: Offset(0, 6 * (1 - value)), child: child),
+    ),
+    child: child,
+  );
+}
+
+class _Empty extends StatelessWidget {
+  const _Empty({super.key, required this.icon, required this.title, required this.detail});
+  final IconData icon;
+  final String title, detail;
+
+  @override
+  Widget build(BuildContext context) => Center(
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(icon, color: Theme.of(context).colorScheme.primary, size: 28),
+        const SizedBox(height: 9),
+        Text(title, style: Theme.of(context).textTheme.titleSmall),
+        const SizedBox(height: 6),
+        Text(detail, style: Theme.of(context).textTheme.bodySmall),
+      ],
+    ),
+  );
+}

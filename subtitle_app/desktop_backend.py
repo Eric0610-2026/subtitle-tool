@@ -1,4 +1,4 @@
-"""JSON-lines adapter for the Electron desktop application."""
+"""JSON-lines adapter for the desktop application."""
 
 import json
 import logging
@@ -324,6 +324,13 @@ class DesktopBackend:
                 elif kind == "file_mode":
                     if not event["needs_transcribe"]:
                         overall.set_file_translation_only(event["idx"])
+                elif kind == "file_completed":
+                    path = Path(event["path"])
+                    with self.lock:
+                        if path in self.batch_paths:
+                            self.jobs = [job for job in self.jobs if job != path]
+                            self.batch_paths.remove(path)
+                            self.publish_queue()
                 elif kind == "pause_before_embed":
                     self.request_pause(event)
                 else:
@@ -560,7 +567,7 @@ def main():
             except BrokenPipeError:
                 break
             except Exception as error:
-                logger.exception("Electron 请求失败")
+                logger.exception("桌面端请求失败")
                 send({"id": request.get("id"), "error": str(error)})
     finally:
         try:

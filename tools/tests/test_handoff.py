@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from subtitle_app import electron_backend
+from subtitle_app import desktop_backend
 from subtitle_app.handoff import (
     MAX_HANDOFF_PATHS,
     decode_handoff_request,
@@ -51,10 +51,10 @@ class TestHandoffProtocol(unittest.TestCase):
         self.assertEqual(error, "文件列表无效")
 
     def test_backend_handoff_reports_added_skipped_and_invalid(self):
-        with tempfile.TemporaryDirectory() as d, patch.object(electron_backend, "ROOT", Path(d)):
+        with tempfile.TemporaryDirectory() as d, patch.object(desktop_backend, "ROOT", Path(d)):
             file = Path(d) / "样片.mp4"
             file.touch()
-            backend = electron_backend.DesktopBackend(Mock())
+            backend = desktop_backend.DesktopBackend(Mock())
             request = json.dumps({"action": "add_media", "paths": [str(file), str(file), "invalid.mp4"]})
             self.assertEqual(backend.handoff(request), {"ok": True, "added": 1, "skipped": 1, "invalid": 1})
             self.assertEqual(backend.jobs, [file.resolve()])

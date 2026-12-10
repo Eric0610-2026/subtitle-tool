@@ -84,6 +84,7 @@ API_RETRY_BASE = cfg.translation.retry_base_delay
 MAX_CACHE_ENTRIES = cfg.translation.max_cache_entries
 PARAGRAPH_GAP = cfg.translation.paragraph_gap_seconds
 CONTEXT_WINDOW = cfg.translation.context_window
+CONTEXT_PREFIX = "（上文）"
 MAX_RECURSION_DEPTH = getattr(cfg.translation, "max_recursion_depth", 5)
 # 熔断：连续 N 批没有任何有效译文 → 判定 API 不可用/全部拒译，中止本文件
 #（防止死 API 或全部拒译时把整批拖进漫长的逐句补翻）
@@ -501,7 +502,7 @@ class TranslationClient:
                 lines = []
                 for p in sorted(paras):
                     for ctx in para_context.get(p, [])[-CONTEXT_WINDOW:]:
-                        lines.append(f"（上文）{ctx}")
+                        lines.append(f"{CONTEXT_PREFIX}{ctx}")
             return "\n".join(lines) + "\n" if lines else ""
 
         with _executor_scope(translation_concurrency) as executor:
@@ -761,15 +762,15 @@ class TranslationClient:
         """批量翻译，带递归深度限制防止栈溢出"""
         if self._stop_check is not None and self._stop_check():
             raise TranslationStopped()
-        prompt_text = json.dumps(texts, ensure_ascii=False)
-        if context:
-            prompt_text = context + prompt_text
         active_names = _active_names(texts, self.name_translations)
+        instruction = make_prompt(self.target_lang, active_names)
+        if context:
+            instruction += "\n以下是已翻译的上文，仅用于理解语境。只翻译用户消息中的数组，不要复述上文。\n" + context.rstrip()
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": make_prompt(self.target_lang, active_names)},
-                {"role": "user", "content": prompt_text},
+                {"role": "system", "content": instruction},
+                {"role": "user", "content": json.dumps(texts, ensure_ascii=False)},
             ],
             "temperature": cfg.translation.temperature,
             "stream": False,
@@ -786,7 +787,7 @@ class TranslationClient:
             # 修正缩进：正确处理递归拆分，增加深度限制
             if len(texts) > 1 and depth < MAX_RECURSION_DEPTH:
                 logger.warning("批量翻译失败（深度 %d），拆分为小批次重试: %s", depth, e)
-                return self._translate_split(texts, context, depth)
+                return self._translate_split(texts, depth)
             elif depth >= MAX_RECURSION_DEPTH:
                 logger.error("翻译递归深度超过限制 %d，返回原文", MAX_RECURSION_DEPTH)
                 return [{"id": i + 1, "zh": t} for i, t in enumerate(texts)]
@@ -804,11 +805,16 @@ class TranslationClient:
                     or any(str(sid) != str(number) for sid, number in zip(ids, numeric_ids))
                     or set(numeric_ids) != set(range(1, len(texts) + 1))):
                 raise RuntimeError("翻译响应条数或 ID 不匹配")
+            if context and any(str(item["zh"]).lstrip().startswith(CONTEXT_PREFIX) for item in translations):
+                raise RuntimeError("翻译响应复述了上文")
             return translations
         except Exception as e:
-            logger.warning("翻译响应解析失败（深度 %d），拆分为小批次重试: %s", depth, e)
+            if context:
+                logger.warning("带上文的翻译响应无效，移除上文后重试本批: %s", e)
+                return self._translate_batch(texts, depth=depth)
             if len(texts) > 1 and depth < MAX_RECURSION_DEPTH:
-                return self._translate_split(texts, context, depth)
+                logger.warning("翻译响应解析失败（深度 %d），拆分为小批次重试: %s", depth, e)
+                return self._translate_split(texts, depth)
             elif depth >= MAX_RECURSION_DEPTH:
                 logger.error("翻译响应解析失败，超过递归深度限制 %d，返回原文", MAX_RECURSION_DEPTH)
                 return [{"id": i + 1, "zh": t} for i, t in enumerate(texts)]
@@ -816,11 +822,11 @@ class TranslationClient:
                 logger.warning("单句翻译响应解析失败，尝试纯文本模式: %s", e)
                 return self._call_api_single_plain(texts[0])
 
-    def _translate_split(self, texts: List[str], context: str, depth: int = 0) -> List[Dict]:
-        """批量翻译在 API 侧失败时拆半重试；对第二个子批的 id 重新编号以避免回填错位。"""
+    def _translate_split(self, texts: List[str], depth: int) -> List[Dict]:
+        """拆半重试时只发送各自的待译句，并修正第二个子批的编号。"""
         mid = len(texts) // 2
-        left = self._translate_batch(texts[:mid], context, depth + 1)
-        right = self._translate_batch(texts[mid:], context, depth + 1)
+        left = self._translate_batch(texts[:mid], depth=depth + 1)
+        right = self._translate_batch(texts[mid:], depth=depth + 1)
         # 两个子批的 id 都从 1 开始；不重排会导致按 id 回填时后批覆盖前批、译文串位。
         # 偏移必须用 mid（右半批在原批次中的真实起点）而非 len(left)：
         # 左半批 API 少返回条目时（截断丢项），len(left) < mid 会让右半批译文整体前移错位

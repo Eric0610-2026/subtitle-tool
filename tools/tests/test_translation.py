@@ -175,6 +175,23 @@ class TestParseResponse(unittest.TestCase):
             self.client._translate_batch(["hello", "world"])
         self.assertEqual(self.client._call_api.call_count, 1)
 
+    def test_context_echo_retries_the_same_batch_without_context(self):
+        texts = ["hello", "world"]
+        context = "（上文）已经到了\n（上文）快进来吧\n"
+        for echo in (context, '["（上文）已经到了", "（上文）快进来吧"]'):
+            with self.subTest(echo=echo):
+                self.client._call_api = MagicMock(side_effect=[
+                    {"choices": [{"message": {"content": echo}}]},
+                    {"choices": [{"message": {"content": '["你好", "世界"]'}}]},
+                ])
+                self.assertEqual(self.client._translate_batch(texts, context),
+                                 [{"id": 1, "zh": "你好"}, {"id": 2, "zh": "世界"}])
+                first, retry = [call.args[0]["messages"] for call in self.client._call_api.call_args_list]
+                self.assertIn(context.rstrip(), first[0]["content"])
+                self.assertNotIn("（上文）", retry[0]["content"])
+                self.assertEqual(json.loads(first[1]["content"]), texts)
+                self.assertEqual(retry[1], first[1])
+
     def setUp(self):
         self.client = TranslationClient(
                                         Path(tempfile.mktemp()), lambda *a: None)
@@ -530,7 +547,7 @@ class TestTranslateSplit(unittest.TestCase):
                               lambda *a: None, batch_size=10)
         c._translate_batch = lambda texts, context="", depth=0: [
             {"id": i + 1, "zh": f"译{t}"} for i, t in enumerate(texts)]
-        out = c._translate_split(["a", "b", "c", "d"], "", 0)
+        out = c._translate_split(["a", "b", "c", "d"], 0)
         ids = [item["id"] for item in out]
         self.assertEqual(ids, [1, 2, 3, 4])
         self.assertEqual([item["zh"] for item in out], ["译a", "译b", "译c", "译d"])
@@ -551,7 +568,7 @@ class TestTranslateSplit(unittest.TestCase):
             return [{"id": i + 1, "zh": f"译{t}"} for i, t in enumerate(texts)]
 
         c._translate_batch = fake_batch
-        out = c._translate_split(["a", "b", "c", "d"], "", 0)
+        out = c._translate_split(["a", "b", "c", "d"], 0)
         by_id = {it["id"]: it["zh"] for it in out}
         # 右半批 id 必须从 mid+1=3 开始，不受左半批丢项影响
         self.assertEqual(by_id.get(3), "译c")

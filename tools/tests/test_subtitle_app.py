@@ -14,12 +14,12 @@ from ctypes import wintypes
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from subtitle_app import electron_backend
+from subtitle_app import desktop_backend
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows launchers")
 class PortableLauncherTest(unittest.TestCase):
-    def test_exe_survives_move_and_finds_electron(self):
+    def test_exe_survives_move_and_finds_flutter_runner(self):
         self._check_launcher("字幕工具.exe")
 
     def _rename_after_exit(self, source, target):
@@ -43,10 +43,10 @@ class PortableLauncherTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             parent = Path(d)
             root = parent / "原目录 with spaces & parentheses (1)"
-            runtime = root / "node_modules/electron/dist"
+            release_dir = Path("desktop/build/windows/x64/runner/Release")
+            runtime = root / release_dir
             runtime.mkdir(parents=True)
             shutil.copy2(launcher, root / launcher.name)
-            (root / "package.json").write_text("{}", encoding="utf-8")
             source = parent / "probe.cs"
             source.write_text(
                 'using System; using System.Diagnostics; using System.IO; using System.Windows.Forms;\n'
@@ -61,7 +61,7 @@ class PortableLauncherTest(unittest.TestCase):
             )
             subprocess.run(
                 [str(compiler), "/nologo", "/target:winexe", "/reference:System.Windows.Forms.dll",
-                 f"/out:{runtime / 'electron.exe'}", str(source)],
+                 f"/out:{runtime / 'subtitle_tool.exe'}", str(source)],
                 check=True, capture_output=True, timeout=20,
             )
             for stage in ("original", "moved"):
@@ -78,7 +78,7 @@ class PortableLauncherTest(unittest.TestCase):
                     deadline = time.monotonic() + 10
                     while not result.exists() and time.monotonic() < deadline:
                         time.sleep(0.05)
-                    self.assertTrue(result.is_file(), "Launcher did not start Electron")
+                    self.assertTrue(result.is_file(), "Launcher did not start the Flutter runner")
                     cwd, runtime_dir, app_path, pid, visible = result.read_text(encoding="utf-8-sig").splitlines()
                     # 探针写完结果后仍可能正在退出；等待其释放目录，再模拟移动。
                     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -93,8 +93,8 @@ class PortableLauncherTest(unittest.TestCase):
                         finally:
                             kernel.CloseHandle(process)
                     self.assertEqual(Path(cwd), root)
-                    self.assertEqual(Path(runtime_dir), root / "node_modules/electron/dist")
-                    self.assertEqual(app_path, ".")
+                    self.assertEqual(Path(runtime_dir), root / release_dir)
+                    self.assertEqual(app_path, "")
                     self.assertEqual(visible, "True", "Launcher hid the native window")
 
 
@@ -104,13 +104,13 @@ class ModelPathMigrationTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name) / "project with spaces"
         self.config = self.root / "subtitle_app" / "config.json"
-        root_patch = patch.object(electron_backend, "ROOT", self.root)
-        config_patch = patch.object(electron_backend, "CONFIG", self.config)
+        root_patch = patch.object(desktop_backend, "ROOT", self.root)
+        config_patch = patch.object(desktop_backend, "CONFIG", self.config)
         root_patch.start()
         config_patch.start()
         self.addCleanup(root_patch.stop)
         self.addCleanup(config_patch.stop)
-        self.backend = electron_backend.DesktopBackend(Mock())
+        self.backend = desktop_backend.DesktopBackend(Mock())
 
     def save_settings(self, **values):
         self.backend.save_settings({"glossary_texts": {}, **values}, permanent=True)
@@ -126,7 +126,7 @@ class ModelPathMigrationTest(unittest.TestCase):
         saved = self.save_settings(model_dir=str(model))["whisper"]["model_dir"]
         self.assertEqual(saved, "models/whisper")
         moved = self.root.with_name("moved project")
-        with patch.object(electron_backend, "ROOT", moved):
+        with patch.object(desktop_backend, "ROOT", moved):
             self.assertEqual(self.backend.resolve_model_dir(saved), str(moved / "models" / "whisper"))
 
     def test_external_model_is_preserved(self):

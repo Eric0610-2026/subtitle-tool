@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from subtitle_app import electron_backend, local_service
+from subtitle_app import desktop_backend, local_service
 
 
 class ModelManagerTest(unittest.TestCase):
@@ -12,11 +12,11 @@ class ModelManagerTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        root_patch = patch.object(electron_backend, "ROOT", self.root)
+        root_patch = patch.object(desktop_backend, "ROOT", self.root)
         root_patch.start()
         self.addCleanup(root_patch.stop)
         self.events = []
-        self.backend = electron_backend.DesktopBackend(lambda message: self.events.append(message["event"]))
+        self.backend = desktop_backend.DesktopBackend(lambda message: self.events.append(message["event"]))
 
     def test_whisper_load_uses_configured_path_and_shared_transcriber(self):
         model_dir = self.root / "whisper"
@@ -27,8 +27,8 @@ class ModelManagerTest(unittest.TestCase):
                 patch.object(self.backend, "model_states", return_value={}):
             self.backend.change_model("whisper", "load", settings)
         load.assert_called_once_with(
-            model_dir, electron_backend.cfg.whisper.device,
-            electron_backend.cfg.whisper.compute_type, self.backend.emit,
+            model_dir, desktop_backend.cfg.whisper.device,
+            desktop_backend.cfg.whisper.compute_type, self.backend.emit,
         )
 
     def test_missing_whisper_does_not_load_a_remote_model(self):

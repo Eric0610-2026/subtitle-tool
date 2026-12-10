@@ -389,6 +389,7 @@ class SubtitleWorker:
                 self._bump_counter("translated")
                 self._post_counter(file_post, total)
                 file_post({"type": "current", "message": f"[{idx}/{total}] 跳过：{item.name}"})
+                file_post({"type": "file_completed", "path": str(item)})
                 return None
             src_srt_for_retry: Optional[Path] = None
             if has_state:

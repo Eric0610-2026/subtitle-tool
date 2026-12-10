@@ -516,6 +516,7 @@ def translate_only(source_srt: Path, output_dir: Path, item: Path,
         except Exception as e:
             logger.warning("上报翻译完成计数失败: %s", e)
     post({"type": "language", "message": f"语言：{language}"})
+    post({"type": "file_completed", "path": str(item)})
 
 
 def _safe_unlink(path: Path, post: Callable = None, label: str = "") -> None:

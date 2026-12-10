@@ -9,19 +9,15 @@ internal static class Launcher
     private static int Main()
     {
         string root = AppDomain.CurrentDomain.BaseDirectory;
-        string manifest = Path.Combine(root, "package.json");
-        string electron = Path.Combine(root, "node_modules", "electron", "dist", "electron.exe");
+        string runner = Path.Combine(root, "desktop", "build", "windows", "x64", "runner", "Release", "subtitle_tool.exe");
         try
         {
-            if (!File.Exists(manifest))
-                throw new FileNotFoundException("未找到 package.json，请将启动器放在项目根目录中。", manifest);
-            if (!File.Exists(electron))
-                throw new FileNotFoundException("请在项目目录执行 npm ci 和 npx install-electron，再启动字幕工具。", electron);
+            if (!File.Exists(runner))
+                throw new FileNotFoundException("未找到 Flutter 版字幕工具。请在 desktop 目录运行 flutter build windows --release。", runner);
 
             Process.Start(new ProcessStartInfo
             {
-                FileName = electron,
-                Arguments = ".",
+                FileName = runner,
                 WorkingDirectory = root,
                 UseShellExecute = false,
                 CreateNoWindow = true

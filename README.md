@@ -1,6 +1,6 @@
 # 🎬 本地字幕生成与双语翻译工具
 
-基于 **Electron** 的 Windows 桌面工具，使用 Python 后端执行本地语音转写和 AI 翻译。拖拽视频或音频即可生成字幕，支持批量处理、两阶段顺序调度和 MKV 字幕内嵌。
+基于 **Flutter** 的 Windows 桌面工具，使用 Python 后端执行本地语音转写和 AI 翻译。拖拽视频或音频即可生成字幕，支持批量处理、两阶段顺序调度和 MKV 字幕内嵌。
 
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.10%2B-blue" alt="Python">
@@ -42,7 +42,7 @@
 
 - **操作系统**：Windows 10/11
 - **Python**：3.10+（[下载地址](https://www.python.org/downloads/windows/)，安装时务必勾选 **Add Python to PATH**）
-- **Node.js**：22.12+（用于安装 Electron 和从源码启动）
+- **从源码构建**：Flutter SDK 3.50+ 与 Visual Studio 的 C++ 桌面开发组件。已有 Windows 发布构建时直接使用随包的 Flutter 引擎。
 - **GPU**（强烈推荐）：NVIDIA 显卡 + [CUDA 12.x](https://developer.nvidia.com/cuda-downloads) + [cuDNN](https://developer.nvidia.com/cudnn)；转写可用纯 CPU，速度取决于硬件、模型和音频长度
 
 ---
@@ -63,8 +63,6 @@ cd subtitle-tool
 ```powershell
 py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r tools/requirements.txt
-npm ci
-npx install-electron
 ```
 
 如需 NVIDIA GPU 加速，先按 [PyTorch 安装页面](https://pytorch.org/get-started/locally/) 选择适合本机驱动的 CUDA 构建，用 `.\.venv\Scripts\python.exe -m pip` 安装，再执行上方的依赖清单命令。运行 `.\.venv\Scripts\python.exe -c "import torch; print(torch.cuda.is_available())"` 验证；输出 `False` 时检查驱动和 PyTorch 构建。纯 CPU 运行时，将 `subtitle_app/config.json` 中的 `whisper.device` 设为 `cpu`，`whisper.compute_type` 设为 `int8`。
@@ -103,10 +101,16 @@ Git 仓库**不包含** llama.cpp 可执行文件和 Hy-MT2 模型。将 Windows
 if (-not (Test-Path subtitle_app/config.json)) {
     Copy-Item subtitle_app/config.example.json subtitle_app/config.json
 }
-npm start
+Push-Location desktop
+try {
+    flutter pub get
+    flutter build windows --release
+} finally {
+    Pop-Location
+}
 ```
 
-也可以双击项目根目录的 `字幕工具.exe`。启动器从项目目录加载 Electron，后端优先使用 `.venv/Scripts/python.exe`，其次使用系统 PATH 中的 Python。已有配置、模型、缓存和任务断点可直接复用。
+构建成功后，双击项目根目录的 `字幕工具.exe`。启动器会打开 `desktop/build/windows/x64/runner/Release/` 中的 Flutter 窗口。后端优先使用 `.venv/Scripts/python.exe`，其次使用系统 PATH 中的 Python。已有配置、模型、缓存和任务断点可直接复用。
 
 先用短文件验证转写，再开启翻译验证本地服务。翻译失败时检查上述两个目录和 `cache/.llama-server.log`。
 
@@ -123,7 +127,7 @@ npm start
 
 > **移动项目目录**：先彻底退出程序，再移动整个文件夹（包括 `字幕工具.exe`、模型、工具和所需缓存），移动后双击新目录中的 `字幕工具.exe` 即可。项目内模型应使用默认相对路径，或通过设置界面永久保存为相对路径；缓存和日志也随项目目录定位。项目外部的媒体、模型或 Python 安装位置发生变化时，仍需更新对应配置或环境；复制到另一台电脑还需按下方说明准备运行环境。
 
-> **换电脑迁移**：从旧电脑复制 `subtitle_app/config.json`（检查绝对路径）、`models/` 和所需的 `tools/llama-cpp/`、`tools/ffmpeg.exe`、`tools/ffprobe.exe`。若要保留翻译缓存、处理记录和字幕备份，再复制 `cache/` 与 `logs/srt_backup/`。这些目录或文件不会随 Git 克隆。新电脑按上面的安装步骤准备 Python、Node.js 和所需显卡驱动。
+> **换电脑迁移**：从旧电脑复制 `subtitle_app/config.json`（检查绝对路径）、`models/` 和所需的 `tools/llama-cpp/`、`tools/ffmpeg.exe`、`tools/ffprobe.exe`。若要保留翻译缓存、处理记录和字幕备份，再复制 `cache/` 与 `logs/srt_backup/`。这些目录或文件不会随 Git 克隆。新电脑准备 Python 和所需显卡驱动，并复制完整的 Flutter `Release/` 目录到上述路径，或重新构建。
 
 ---
 
@@ -136,7 +140,7 @@ npm start
 3. **点击「▶ 开始处理」**：程序先完成全部转写，再逐文件翻译（如已开启）并尝试 MKV 内嵌
 4. **查看结果**：视频内嵌正常完成且时长验证通过时，在原目录生成 MKV，并删除原视频和工作目录中的 SRT；超时、异常退出或时长不符时保留原视频。未内嵌时，在原目录保留外挂 SRT。字幕副本会写入 `logs/srt_backup/`，按设置的份数轮换；同秒备份使用编号区分，已有 MKV 输出也会避让。
 
-运行中也可继续添加视频/音频；每批完成后读取尚未处理且未忽略的任务，直到没有新增任务才结束。整轮使用启动时的设置，当前批次不受移除或清空影响；待处理任务可以移除或清空。失败批次不会阻塞后续批次，最终汇总失败。停止会结束整轮并保留列表；「开始处理」重新处理列表，「重试」跳过已完成内容。
+运行中也可继续添加视频/音频；每批完成后读取尚未处理且未忽略的任务，直到没有新增任务才结束。整轮使用启动时的设置，当前批次不受手动移除或清空影响，等待处理的任务可移除或清空。每个文件成功生成外挂 SRT 或通过验证的内嵌 MKV 后，自动从待处理列表移除。失败、忽略及停止时尚未完成的文件继续留在列表。失败后继续后续批次，结束时汇总失败。「开始处理」处理列表中的未忽略文件，「重试」还会跳过并移除判定为已完成的文件。
 
 字幕支持 UTF-8、GBK 及带/不带 BOM 的 UTF-16，预览和分页编辑会保留正文内空行。
 损坏编码、异常时间戳或没有有效区块的字幕会提示错误。模型返回原文的句子不算完成，
@@ -209,11 +213,10 @@ npm start
 ## 📂 项目结构
 
 ```
-├── 字幕工具.exe                   # 可移动的 Windows Electron 启动入口
-├── package.json                   # Electron 依赖与启动命令
-├── electron/                      # 窗口、界面与系统集成
+├── 字幕工具.exe                   # Flutter 版 Windows 启动入口
+├── desktop/                       # Flutter 前端、Windows runner 与构建产物
 ├── subtitle_app/                  # 主应用包
-│   ├── electron_backend.py        # Electron 与字幕处理流程之间的接口
+│   ├── desktop_backend.py        # 桌面前端的 Python 进程协议
 │   ├── transcriber.py             # 音频提取 + faster-whisper 语音转写
 │   ├── translation.py             # 本地翻译客户端（缓存、批量、断点续翻）
 │   ├── translator.py              # 翻译阶段编排（翻译 → 落盘 → MKV 内嵌）
@@ -273,7 +276,7 @@ python -m unittest tools.tests.test_subtitle_app -v
 
 | 组件 | 用途 |
 |------|------|
-| [Electron](https://www.electronjs.org/) | 桌面界面及 Windows 集成 |
+| [Flutter](https://flutter.dev/) | 桌面界面及 Windows 集成 |
 | [faster-whisper](https://github.com/SYSTRAN/faster-whisper) | 本地语音识别（CTranslate2 加速） |
 | [ffmpeg](https://ffmpeg.org/) | 音频提取、字幕内嵌（MP4 → MKV 重封装） |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) | 本地 Hy-MT2 翻译模型推理服务 |

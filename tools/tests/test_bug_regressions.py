@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from subtitle_app import electron_backend, translation
+from subtitle_app import desktop_backend, translation
 from subtitle_app.config import Config
 from subtitle_app.srt_utils import SubtitleBlock, load_json, save_json, sanitize_blocks, sentence_cache_key
 from subtitle_app.translator import translate_only
@@ -26,11 +26,11 @@ class TestDesktopRegressions(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        root_patch = patch.object(electron_backend, "ROOT", self.root)
+        root_patch = patch.object(desktop_backend, "ROOT", self.root)
         root_patch.start()
         self.addCleanup(root_patch.stop)
         self.events = []
-        self.backend = electron_backend.DesktopBackend(lambda message: self.events.append(message["event"]))
+        self.backend = desktop_backend.DesktopBackend(lambda message: self.events.append(message["event"]))
 
     def test_legacy_light_header_uses_default_color(self):
         config = self.root / "config.json"
@@ -38,8 +38,8 @@ class TestDesktopRegressions(unittest.TestCase):
             "light": {"header": " #1A1A2E ", "accent": "#315cc9"},
             "dark": {"header": "#1a1a2e"},
         }})
-        with patch.object(electron_backend, "cfg", Config(config)), \
-                patch.object(electron_backend, "find_tool", return_value=None):
+        with patch.object(desktop_backend, "cfg", Config(config)), \
+                patch.object(desktop_backend, "find_tool", return_value=None):
             themes = self.backend.initial_state()["themeOverrides"]
         self.assertEqual(themes, {
             "light": {"accent": "#315cc9"}, "dark": {"header": "#1a1a2e"},
@@ -49,7 +49,7 @@ class TestDesktopRegressions(unittest.TestCase):
         path = self.root / "movie.mp4"
         path.touch()
         save_json(self.root / ".subtitle_progress.json", {"ignored": [str(path)]})
-        backend = electron_backend.DesktopBackend(Mock())
+        backend = desktop_backend.DesktopBackend(Mock())
         backend.add([str(path)])
         self.assertTrue(backend.history_path.exists())
         self.assertTrue(backend.queue()[0]["ignored"])
@@ -90,12 +90,13 @@ class TestDesktopRegressions(unittest.TestCase):
 
     def test_stop_prevents_next_batch_and_preserves_waiting_files(self):
         backend = self.backend
-        first, waiting = self.root / "first.mp4", self.root / "waiting.mp4"
-        first.touch()
-        waiting.touch()
-        backend.add([str(first)])
+        completed, active, waiting = (self.root / f"{name}.mp4" for name in ("completed", "active", "waiting"))
+        for path in (completed, active, waiting):
+            path.touch()
+        backend.add(list(map(str, (completed, active))))
 
         def run_batch(jobs, opts):
+            opts["post"]({"type": "file_completed", "path": str(completed)})
             backend.add([str(waiting)])
             backend.stop()
             opts["post"]({"type": "done", "stopped": True})
@@ -105,8 +106,57 @@ class TestDesktopRegressions(unittest.TestCase):
                 patch.object(backend.worker, "thread", Mock()):
             backend.start_processing()
         start.assert_called_once()
-        self.assertEqual(backend.jobs, [first, waiting])
+        self.assertEqual(backend.jobs, [active, waiting])
         self.assertTrue(self.events[-1]["stopped"])
+
+    def test_pipeline_removes_each_completed_media_from_queue(self):
+        backend = self.backend
+        completed = self.root / "movie.mp4"
+        failed = self.root / "other" / completed.name
+        failed.parent.mkdir()
+        audio = self.root / "audio.wav"
+        embedded = self.root / "embedded.mp4"
+        skipped = self.root / "skipped.mp4"
+        ignored = self.root / "ignored.mp4"
+        paths = [completed, failed, audio, embedded, skipped, ignored]
+        srt = "1\n00:00:00,000 --> 00:00:01,000\nHello\n"
+        for path in paths:
+            path.touch()
+            path.with_suffix(".en.srt").write_text(srt if path != failed else "", encoding="utf-8")
+        skipped.with_suffix(".mkv").touch()
+        backend.settings["pause_before_embed"] = False
+        backend.add(list(map(str, paths)))
+        backend.change_queue("ignore", [str(ignored)])
+
+        def embed(video, *args, **kwargs):
+            if video == embedded:
+                output = video.with_suffix(".mkv")
+                output.touch()
+                return output, True
+            return None, False
+
+        with patch("subtitle_app.pipeline.find_tool", return_value="mock-ffmpeg"), \
+                patch("subtitle_app.translator.embed_subtitles_to_video", side_effect=embed):
+            backend.start_processing(translate=False, retry=True)
+            backend.task.join(timeout=5)
+            self.assertFalse(backend.task.is_alive())
+
+        done_index = next(i for i, event in enumerate(self.events) if event["type"] == "done")
+        self.assertTrue(self.events[done_index]["failed"])
+        queue_updates = [[Path(job["path"]) for job in event["jobs"]]
+                         for event in self.events[:done_index] if event["type"] == "queue"]
+        self.assertEqual(queue_updates[-4:], [
+            [completed, failed, audio, embedded, ignored],
+            [failed, audio, embedded, ignored],
+            [failed, embedded, ignored],
+            [failed, ignored],
+        ])
+        self.assertEqual(backend.jobs, [failed, ignored])
+        self.assertTrue(completed.exists())
+        self.assertTrue(completed.with_suffix(".srt").is_file())
+        self.assertTrue(audio.with_suffix(".srt").is_file())
+        self.assertTrue(embedded.with_suffix(".mkv").is_file())
+        self.assertCountEqual(backend.history()["done"], map(str, (completed, audio, embedded)))
 
     def test_completed_history_matches_full_path_only(self):
         first, second = self.root / "目录 A", self.root / "目录 B"
@@ -136,7 +186,7 @@ class TestDesktopRegressions(unittest.TestCase):
         self.assertFalse(self.backend.queue()[0]["ignored"])
 
     def test_cache_deletes_one_before_first_translation(self):
-        path = self.root / electron_backend.CACHE
+        path = self.root / desktop_backend.CACHE
         save_json(path, {"a": "one", "b": "two", "c": "three"})
         with patch.object(translation, "_shared_cache", {}), patch.object(translation, "_shared_cache_path", None):
             self.assertEqual(dict(self.backend.cache(["a"])), {"b": "two", "c": "three"})
@@ -146,7 +196,7 @@ class TestDesktopRegressions(unittest.TestCase):
         video, subtitle, mkv = (self.root / f"test.{ext}" for ext in ("mp4", "srt", "mkv"))
         for path in (video, subtitle, mkv):
             path.touch()
-        with patch.object(electron_backend.muxer, "embed_subtitles_to_video", return_value=(mkv, False)):
+        with patch.object(desktop_backend.muxer, "embed_subtitles_to_video", return_value=(mkv, False)):
             self.backend.process_media("embed", [(video, subtitle)], "ffmpeg", False)
         self.assertTrue(video.exists())
         self.assertTrue(subtitle.exists())

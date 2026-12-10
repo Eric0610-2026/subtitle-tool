@@ -1,0 +1,1114 @@
+part of 'main.dart';
+
+class DialogFrame extends StatelessWidget {
+  const DialogFrame({
+    super.key,
+    required this.title,
+    required this.body,
+    this.actions = const [],
+    this.width = 680,
+    this.dismiss = true,
+  });
+  final String title;
+  final Widget body;
+  final List<Widget> actions;
+  final double width;
+  final bool dismiss;
+
+  @override
+  Widget build(BuildContext context) => Dialog(
+    insetPadding: const EdgeInsets.all(28),
+    clipBehavior: Clip.antiAlias,
+    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+    child: SizedBox(
+      width: width,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(19, 12, 10, 10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    title,
+                    style: Theme.of(context).textTheme.titleLarge,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                if (dismiss)
+                  IconButton(
+                    onPressed: () => Navigator.maybePop(context),
+                    tooltip: '关闭',
+                    icon: const Icon(Icons.close),
+                  ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Flexible(
+            child: Padding(padding: const EdgeInsets.all(16), child: body),
+          ),
+          if (actions.isNotEmpty) ...[
+            const Divider(height: 1),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              child: OverflowBar(alignment: MainAxisAlignment.end, spacing: 5, children: actions),
+            ),
+          ],
+        ],
+      ),
+    ),
+  );
+}
+
+Future<double?> readOffset(BuildContext context) =>
+    showMotionDialog<double>(context, const _OffsetDialog());
+
+class _OffsetDialog extends StatefulWidget {
+  const _OffsetDialog();
+  @override
+  State<_OffsetDialog> createState() => _OffsetDialogState();
+}
+
+class _OffsetDialogState extends State<_OffsetDialog> {
+  final _field = TextEditingController(text: '0');
+  String? _error;
+  @override
+  void dispose() {
+    _field.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final value = double.tryParse(_field.text.trim());
+    if (value == null || !value.isFinite) {
+      setState(() => _error = '请输入有效的秒数');
+    } else {
+      Navigator.pop(context, value);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => DialogFrame(
+    title: '时间偏移',
+    width: 360,
+    body: TextField(
+      controller: _field,
+      autofocus: true,
+      keyboardType: const TextInputType.numberWithOptions(decimal: true, signed: true),
+      decoration: InputDecoration(labelText: '偏移秒数', helperText: '正数延后，负数提前', errorText: _error),
+      onSubmitted: (_) => _submit(),
+    ),
+    actions: [PressButton('应用', filled: true, action: _submit)],
+  );
+}
+
+class SettingsDialog extends StatefulWidget {
+  const SettingsDialog({super.key, required this.state});
+  final DesktopState state;
+  @override
+  State<SettingsDialog> createState() => _SettingsDialogState();
+}
+
+class _SettingsDialogState extends State<SettingsDialog> {
+  DesktopState get state => widget.state;
+  late final Json _values = {...state.settings};
+  late final Map<String, String> _glossaries = object(_values['name_glossaries']).map(
+    (language, value) => MapEntry(
+      language,
+      object(value).entries.map((entry) => '${entry.key}=${entry.value}').join('\n'),
+    ),
+  );
+  late final _glossary = TextEditingController(text: _glossaries[_values['target_lang']] ?? '');
+  late final _fields = <String, TextEditingController>{
+    for (final key in [
+      'model_dir',
+      'default_video_dir',
+      'translation_batch_size',
+      'backup_max_files',
+    ])
+      key: TextEditingController(text: _values[key]?.toString() ?? ''),
+  };
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _glossary.dispose();
+    for (final controller in _fields.values) {
+      controller.dispose();
+    }
+    super.dispose();
+  }
+
+  Future<void> _save(bool permanent) async {
+    final batch = _values['send_all'] == true
+        ? state.settings['translation_batch_size']
+        : int.tryParse(_fields['translation_batch_size']!.text);
+    final backup = int.tryParse(_fields['backup_max_files']!.text);
+    if (batch is! int ||
+        batch < 10 ||
+        batch > 5000 ||
+        backup == null ||
+        backup < 0 ||
+        backup > 10000) {
+      setState(() => _error = '每批句数须为 10–5000，备份份数须为 0–10000。');
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    _glossaries[_values['target_lang'] as String] = _glossary.text;
+    try {
+      state.settings = object(
+        await state.call('save_settings', [
+          {
+            ..._values,
+            'model_dir': _fields['model_dir']!.text,
+            'default_video_dir': _fields['default_video_dir']!.text,
+            'translation_batch_size': batch,
+            'backup_max_files': backup,
+            'glossary_texts': _glossaries,
+          },
+          permanent,
+        ]),
+      );
+      if (mounted) Navigator.pop(context);
+    } catch (error) {
+      if (mounted)
+        setState(() {
+          _saving = false;
+          _error = state._errorText(error);
+        });
+    }
+  }
+
+  Widget _folder(String key, String label) => Padding(
+    padding: const EdgeInsets.only(bottom: 9),
+    child: Row(
+      children: [
+        Expanded(
+          child: TextField(
+            controller: _fields[key],
+            decoration: InputDecoration(labelText: label),
+          ),
+        ),
+        const SizedBox(width: 7),
+        PressButton(
+          '浏览',
+          action: () => unawaited(
+            state.run(() async {
+              final controller = _fields[key]!;
+              final path = await getDirectoryPath(
+                initialDirectory: controller.text.isEmpty ? null : controller.text,
+              );
+              if (mounted && path != null) controller.text = path;
+            }),
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _check(String key, String label) => SizedBox(
+    width: 198,
+    child: CheckboxListTile(
+      title: Text(label),
+      dense: true,
+      contentPadding: EdgeInsets.zero,
+      controlAffinity: ListTileControlAffinity.leading,
+      value: _values[key] == true,
+      onChanged: (value) => setState(() => _values[key] = value == true),
+    ),
+  );
+
+  Widget _language(String key, String label, {bool auto = false}) {
+    final languages = <String, String>{
+      if (auto) 'auto': '自动检测',
+      for (final entry in object(state.initial['languages']).entries)
+        entry.key: entry.value.toString(),
+    };
+    final current = _values[key]?.toString();
+    if (current != null && !languages.containsKey(current)) languages[current] = current;
+    return _SelectMenu<String>(
+      value: current,
+      label: label,
+      options: languages,
+      onChanged: (value) {
+        setState(() {
+          if (key == 'target_lang') {
+            _glossaries[_values[key] as String] = _glossary.text;
+            _glossary.text = _glossaries[value] ?? '';
+          }
+          _values[key] = value;
+        });
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => DialogFrame(
+    title: '更多设置',
+    body: SingleChildScrollView(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('语音识别', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 11),
+          _folder('model_dir', '模型目录'),
+          _folder('default_video_dir', '默认视频目录'),
+          _language('language', '识别语言', auto: true),
+          Wrap(
+            children: [
+              _check('extract_audio', '提取音频'),
+              _check('vad_filter', 'VAD 过滤'),
+              _check('reuse_auto_lang', '复用同批语言检测'),
+            ],
+          ),
+          const Divider(height: 20),
+          Text('本地翻译 · Hy-MT2', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 10),
+          _language('target_lang', '目标语言'),
+          const SizedBox(height: 9),
+          TextField(
+            controller: _glossary,
+            minLines: 2,
+            maxLines: 4,
+            decoration: const InputDecoration(labelText: '人名译法', hintText: '每行一组，例如 原名=译名'),
+          ),
+          Wrap(
+            children: [
+              _check('translation_only', '只要译文'),
+              _check('send_all', '一次性发送全部文本'),
+              _check('pause_before_embed', '嵌入前暂停确认'),
+            ],
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _fields['translation_batch_size'],
+                  enabled: _values['send_all'] != true,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(labelText: '每批句数'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: TextField(
+                  controller: _fields['backup_max_files'],
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(labelText: '备份份数', helperText: '0 表示不清理'),
+                ),
+              ),
+            ],
+          ),
+          if (_error case final error?)
+            Text(error, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+        ],
+      ),
+    ),
+    actions: [
+      PressButton(
+        '处理历史',
+        quiet: true,
+        action: () =>
+            unawaited(showMotionDialog(context, RecordsDialog(state: state, cache: false))),
+      ),
+      PressButton(
+        '翻译缓存',
+        quiet: true,
+        action: () =>
+            unawaited(showMotionDialog(context, RecordsDialog(state: state, cache: true))),
+      ),
+      PressButton('本次有效', action: _saving ? null : () => unawaited(_save(false))),
+      PressButton('永久保存', filled: true, action: _saving ? null : () => unawaited(_save(true))),
+    ],
+  );
+}
+
+class ModelsDialog extends StatefulWidget {
+  const ModelsDialog({super.key, required this.state});
+  final DesktopState state;
+  @override
+  State<ModelsDialog> createState() => _ModelsDialogState();
+}
+
+class _ModelsDialogState extends State<ModelsDialog> {
+  DesktopState get state => widget.state;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_refresh());
+  }
+
+  Future<void> _refresh() => state.run(state.refreshModels);
+
+  Widget _row(String label, String model) {
+    final data = object(state.models[model]);
+    final loaded = data['loaded'] == true, running = data['running'] == true;
+    final detail = data.isEmpty
+        ? '检查中'
+        : model == 'whisper'
+        ? data['name']?.toString() ?? '未加载'
+        : loaded
+        ? (data['owned'] == true ? '已就绪 · 本应用启动' : '已就绪 · 外部启动')
+        : running
+        ? '端口已监听，服务未就绪'
+        : '未加载';
+    final enabled = state.idle && data.isNotEmpty;
+    return ListTile(
+      title: Text(label),
+      subtitle: Text(detail),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          PressButton(
+            '加载',
+            action: enabled && !loaded && !running
+                ? () => unawaited(
+                    state.run(() async {
+                      await state.call('operate_model', [model, 'load']);
+                    }),
+                  )
+                : null,
+          ),
+          PressButton(
+            '卸下',
+            quiet: true,
+            action: enabled && (loaded || running)
+                ? () => unawaited(
+                    state.run(() async {
+                      await state.call('operate_model', [model, 'unload']);
+                    }),
+                  )
+                : null,
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: state,
+    builder: (context, _) => DialogFrame(
+      title: '本地模型管理',
+      width: 590,
+      body: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _row('Whisper', 'whisper'),
+          _row('Hy-MT2', 'hy-mt2'),
+          if (state.modelDetail.isNotEmpty) Text(state.modelDetail),
+        ],
+      ),
+      actions: [
+        PressButton(
+          '刷新状态',
+          action: state.ready && state.busy != 'model' ? () => unawaited(_refresh()) : null,
+        ),
+      ],
+    ),
+  );
+}
+
+class EditorDialog extends StatefulWidget {
+  const EditorDialog({
+    super.key,
+    required this.state,
+    required this.source,
+    this.checkOnOpen = false,
+  });
+  final DesktopState state;
+  final PreviewData source;
+  final bool checkOnOpen;
+  @override
+  State<EditorDialog> createState() => _EditorDialogState();
+}
+
+class _EditorDialogState extends State<EditorDialog> {
+  DesktopState get state => widget.state;
+  final _editor = TextEditingController();
+  final _find = TextEditingController();
+  final _pageField = TextEditingController(text: '1');
+  final _focus = FocusNode();
+  final _pages = <String>[];
+  List<dynamic>? _issues;
+  List<dynamic> _fallback = [];
+  int _page = 0, _size = 100;
+  int _pageDirection = 0;
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _fallback = widget.source.fallback;
+    unawaited(_analyze(widget.source.text, check: widget.checkOnOpen, rebuild: true));
+  }
+
+  @override
+  void dispose() {
+    _editor.dispose();
+    _find.dispose();
+    _pageField.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  Future<void> _analyze(
+    String text, {
+    bool check = false,
+    bool rebuild = false,
+    double? shift,
+    int? size,
+  }) async {
+    try {
+      final result = object(
+        await state.call('analyze', [
+          text,
+          shift == null ? _fallback : [],
+          widget.source.paired,
+          shift,
+        ]),
+      );
+      if (!mounted) return;
+      setState(() {
+        if (rebuild) {
+          final index = _page * _size;
+          if (size != null) _size = size;
+          final blocks = array(result['blocks']).cast<String>();
+          _pages.clear();
+          for (var start = 0; start < blocks.length; start += _size) {
+            _pages.add(blocks.sublist(start, math.min(blocks.length, start + _size)).join('\n\n'));
+          }
+          if (_pages.isEmpty) _pages.add(result['text'] as String? ?? text);
+          _showPage(index ~/ _size);
+        }
+        if (shift != null) _fallback = [];
+        if (check)
+          _issues = array(result['issues']);
+        else if (rebuild)
+          _issues = null;
+        _loading = false;
+      });
+    } catch (error) {
+      if (mounted) {
+        setState(() => _loading = false);
+        state.toast(state._errorText(error));
+      }
+    }
+  }
+
+  String _all() {
+    if (_pages.isEmpty) return widget.source.text;
+    _pages[_page] = _editor.text;
+    return _pages.where((page) => page.trim().isNotEmpty).join('\n\n');
+  }
+
+  void _showPage(int page) {
+    if (_pages.isEmpty) return;
+    _page = page.clamp(0, _pages.length - 1);
+    _pageField.text = '${_page + 1}';
+    _editor.text = _pages[_page];
+  }
+
+  void _go(int page) {
+    _all();
+    final bounded = page.clamp(0, math.max(0, _pages.length - 1)).toInt();
+    setState(() {
+      _pageDirection = bounded.compareTo(_page);
+      _showPage(bounded);
+    });
+  }
+
+  void _select(int start, int end) {
+    _editor.selection = TextSelection(baseOffset: start, extentOffset: end);
+    _focus.requestFocus();
+  }
+
+  void _findNext() {
+    final query = _find.text.toLowerCase();
+    if (query.isEmpty || _pages.isEmpty) return;
+    _all();
+    final first = _editor.selection.isValid ? _editor.selection.end : 0;
+    for (var step = 0; step <= _pages.length; step++) {
+      final page = (_page + step) % _pages.length;
+      final index = _pages[page].toLowerCase().indexOf(query, step == 0 ? first : 0);
+      if (index < 0) continue;
+      if (page != _page) _go(page);
+      _select(index, index + query.length);
+      return;
+    }
+    state.toast('未找到匹配字幕');
+  }
+
+  void _jumpIssue(dynamic raw) {
+    final number = array(raw).first as int;
+    _go((number - 1) ~/ _size);
+    final blocks = PreviewData._timing.allMatches(_editor.text).toList();
+    final index = (number - 1) % _size;
+    if (index < blocks.length) _select(blocks[index].start, blocks[index].end);
+  }
+
+  Future<void> _apply(bool save) => state.run(() async {
+    final text = _all();
+    final path = save ? await state.saveSubtitle(text, widget.source.path) : widget.source.path;
+    if (save && path == null) return;
+    state.applyPreview(
+      PreviewData(text: text, path: path, paired: widget.source.paired, fallback: _fallback),
+    );
+    if (mounted) Navigator.pop(context);
+  });
+
+  @override
+  Widget build(BuildContext context) => DialogFrame(
+    title: '字幕编辑',
+    width: 900,
+    body: SizedBox(
+      height: 520,
+      child: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : Column(
+              children: [
+                Wrap(
+                  spacing: 7,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    PressButton('上一页', action: _page > 0 ? () => _go(_page - 1) : null),
+                    PressButton(
+                      '下一页',
+                      action: _page + 1 < _pages.length ? () => _go(_page + 1) : null,
+                    ),
+                    SizedBox(
+                      width: 56,
+                      child: TextField(
+                        controller: _pageField,
+                        keyboardType: TextInputType.number,
+                        onSubmitted: (value) => _go((int.tryParse(value) ?? _page + 1) - 1),
+                      ),
+                    ),
+                    Text('/ ${math.max(1, _pages.length)} 页'),
+                    _SelectMenu<int>(
+                      value: _size,
+                      width: 119,
+                      options: const {50: '50 段/页', 100: '100 段/页', 200: '200 段/页'},
+                      onChanged: (value) {
+                        if (value != _size) unawaited(_analyze(_all(), rebuild: true, size: value));
+                      },
+                    ),
+                    SizedBox(
+                      width: 142,
+                      child: TextField(
+                        controller: _find,
+                        decoration: const InputDecoration(hintText: '搜索全文'),
+                        onSubmitted: (_) => _findNext(),
+                      ),
+                    ),
+                    PressButton('查找下一个', quiet: true, action: _findNext),
+                  ],
+                ),
+                const SizedBox(height: 9),
+                Expanded(
+                  child: ClipRect(
+                    child: TweenAnimationBuilder<double>(
+                      key: ValueKey(_page),
+                      tween: Tween(begin: 0, end: 1),
+                      duration: motion(context, _pageDirection == 0 ? 0 : 190),
+                      curve: easeOut,
+                      builder: (_, value, child) => Opacity(
+                        opacity: .65 + .35 * value,
+                        child: Transform.translate(
+                          offset: Offset(_pageDirection * 8 * (1 - value), 0),
+                          child: child,
+                        ),
+                      ),
+                      child: TextField(
+                        controller: _editor,
+                        focusNode: _focus,
+                        expands: true,
+                        minLines: null,
+                        maxLines: null,
+                        textAlignVertical: TextAlignVertical.top,
+                        style: const TextStyle(
+                          fontFamily: 'Consolas',
+                          fontFamilyFallback: ['Microsoft YaHei UI'],
+                        ),
+                        decoration: const InputDecoration(
+                          labelText: '当前页字幕',
+                          alignLabelWithHint: true,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                if (_issues case final issues?) ...[
+                  const SizedBox(height: 8),
+                  Text(issues.isEmpty ? '未发现字幕质量问题' : '发现 ${issues.length} 处问题'),
+                  if (issues.isNotEmpty)
+                    Flexible(
+                      child: ListView.builder(
+                        itemCount: issues.length,
+                        itemBuilder: (_, index) {
+                          final issue = array(issues[index]);
+                          return ListTile(
+                            dense: true,
+                            title: Text('第 ${issue[0]} 段 · ${issue[1]}'),
+                            subtitle: Text(array(issue[2]).join('、')),
+                            onTap: () => _jumpIssue(issue),
+                          );
+                        },
+                      ),
+                    ),
+                ],
+              ],
+            ),
+    ),
+    actions: [
+      PressButton(
+        '时间偏移',
+        quiet: true,
+        action: _loading
+            ? null
+            : () async {
+                final offset = await readOffset(context);
+                if (offset != null && mounted) await _analyze(_all(), rebuild: true, shift: offset);
+              },
+      ),
+      PressButton(
+        '检查全文',
+        quiet: true,
+        action: _loading ? null : () => unawaited(_analyze(_all(), check: true)),
+      ),
+      PressButton('应用到预览', action: _loading ? null : () => unawaited(_apply(false))),
+      PressButton('保存字幕', filled: true, action: _loading ? null : () => unawaited(_apply(true))),
+    ],
+  );
+}
+
+class PauseDialog extends StatefulWidget {
+  const PauseDialog({super.key, required this.state, required this.request});
+  final DesktopState state;
+  final Json request;
+  @override
+  State<PauseDialog> createState() => _PauseDialogState();
+}
+
+class _PauseDialogState extends State<PauseDialog> {
+  late final TextEditingController _editor;
+  bool _sending = false;
+  DesktopState get state => widget.state;
+
+  @override
+  void initState() {
+    super.initState();
+    _editor = TextEditingController(text: widget.request['text'] as String? ?? '');
+    state.addListener(_watch);
+  }
+
+  void _watch() {
+    if (state.pause?['token'] != widget.request['token']) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final route = ModalRoute.of(context);
+        if (route != null && route.isActive) {
+          Navigator.of(context).removeRoute(route);
+        }
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    state.removeListener(_watch);
+    _editor.dispose();
+    super.dispose();
+  }
+
+  Future<void> _send(String action) async {
+    if (_sending) return;
+    setState(() => _sending = true);
+    await state.run(() async {
+      if (action == 'stop') {
+        if (await ask(context, '停止当前任务？', '已写入的检查点会保留。')) await state.call('stop');
+      } else {
+        await state.call('finish_pause', [
+          widget.request['token'],
+          action,
+          _editor.text == widget.request['text'] ? null : _editor.text,
+        ]);
+      }
+    });
+    if (mounted) setState(() => _sending = false);
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope<void>(
+    canPop: false,
+    onPopInvokedWithResult: (didPop, _) {
+      if (!didPop) unawaited(_send('skip'));
+    },
+    child: DialogFrame(
+      title: "确认嵌入字幕 · ${widget.request['file_name']}",
+      width: 850,
+      dismiss: false,
+      body: SizedBox(
+        height: 430,
+        child: TextField(
+          controller: _editor,
+          expands: true,
+          minLines: null,
+          maxLines: null,
+          textAlignVertical: TextAlignVertical.top,
+          decoration: const InputDecoration(labelText: '嵌入前预览和编辑字幕'),
+        ),
+      ),
+      actions: [
+        PressButton('停止任务', quiet: true, action: _sending ? null : () => unawaited(_send('stop'))),
+        PressButton('跳过，保留外挂 SRT', action: _sending ? null : () => unawaited(_send('skip'))),
+        PressButton(
+          '确认嵌入',
+          filled: true,
+          action: _sending ? null : () => unawaited(_send('embed')),
+        ),
+      ],
+    ),
+  );
+}
+
+class MediaDialog extends StatefulWidget {
+  const MediaDialog({super.key, required this.state, required this.embed});
+  final DesktopState state;
+  final bool embed;
+  @override
+  State<MediaDialog> createState() => _MediaDialogState();
+}
+
+class _MediaDialogState extends State<MediaDialog> {
+  DesktopState get state => widget.state;
+  final _entries = <dynamic>[];
+  String? _video, _subtitle;
+  bool _convert = false, _starting = false;
+
+  Future<void> _pick(bool video) => state.run(() async {
+    if (video) {
+      final files = await pickMedia(state, video: true, multi: !widget.embed);
+      if (!mounted || files.isEmpty) return;
+      if (!widget.embed) {
+        setState(() {
+          for (final path in files) {
+            if (!_entries.contains(path)) _entries.add(path);
+          }
+        });
+        return;
+      }
+      final file = files.first;
+      setState(() {
+        _video = file;
+        _subtitle = null;
+      });
+      final match = await state.call('match', [file]) as String?;
+      if (mounted && _video == file && _subtitle == null) setState(() => _subtitle = match);
+    } else {
+      final file = await openFile(acceptedTypeGroups: [srtType]);
+      if (!mounted || file == null) return;
+      setState(() => _subtitle = file.path);
+      if (_video == null) {
+        final match = await state.call('match', [file.path]) as String?;
+        if (mounted && _subtitle == file.path && _video == null) setState(() => _video = match);
+      }
+    }
+  });
+
+  Future<void> _start() async {
+    final kind = widget.embed ? '嵌入' : '提取';
+    if (!await ask(
+      context,
+      '确认$kind ${_entries.length} 个文件的字幕？',
+      widget.embed
+          ? '嵌入成功且通过时长验证后，原视频与字幕文件会被删除。'
+          : _convert
+          ? '转换为 MP4 成功且通过时长验证后，原视频会被删除。'
+          : '字幕将输出到视频所在目录。',
+    ))
+      return;
+    if (!mounted) return;
+    setState(() => _starting = true);
+    await state.run(() async {
+      await state.call('start_media', [
+        widget.embed ? 'embed' : 'extract',
+        List.of(_entries),
+        _convert,
+      ]);
+      if (mounted) Navigator.pop(context);
+    });
+    if (mounted) setState(() => _starting = false);
+  }
+
+  @override
+  Widget build(BuildContext context) => DialogFrame(
+    title: widget.embed ? '嵌入字幕' : '提取字幕',
+    body: SizedBox(
+      height: 345,
+      child: Column(
+        children: [
+          if (widget.embed) ...[
+            ListTile(
+              dense: true,
+              title: Text(_video ?? '请选择视频'),
+              trailing: PressButton('选择视频', action: () => unawaited(_pick(true))),
+            ),
+            ListTile(
+              dense: true,
+              title: Text(_subtitle ?? '请选择字幕'),
+              trailing: PressButton('选择字幕', action: () => unawaited(_pick(false))),
+            ),
+            PressButton(
+              '添加到列表',
+              action: _video != null && _subtitle != null
+                  ? () => setState(() {
+                      if (!_entries.any((entry) => entry[0] == _video))
+                        _entries.add([_video!, _subtitle!]);
+                      _video = _subtitle = null;
+                    })
+                  : null,
+            ),
+          ] else
+            Row(
+              children: [
+                PressButton('选择视频', action: () => unawaited(_pick(true))),
+                Checkbox(value: _convert, onChanged: (value) => setState(() => _convert = value!)),
+                const Text('提取后转为 MP4'),
+              ],
+            ),
+          const Divider(),
+          Expanded(
+            child: ListView.builder(
+              itemCount: _entries.length,
+              itemBuilder: (_, index) {
+                final entry = _entries[index];
+                return ListTile(
+                  dense: true,
+                  title: Text(basename(widget.embed ? entry[0] as String : entry as String)),
+                  subtitle: widget.embed ? Text(basename(entry[1] as String)) : null,
+                  trailing: IconButton(
+                    tooltip: '移除',
+                    icon: const Icon(Icons.close),
+                    onPressed: () => setState(() => _entries.removeAt(index)),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    ),
+    actions: [
+      PressButton(
+        '清空',
+        quiet: true,
+        action: _entries.isEmpty ? null : () => setState(_entries.clear),
+      ),
+      PressButton(
+        '开始',
+        filled: true,
+        action: _entries.isEmpty || _starting ? null : () => unawaited(_start()),
+      ),
+    ],
+  );
+}
+
+class RecordsDialog extends StatefulWidget {
+  const RecordsDialog({super.key, required this.state, required this.cache});
+  final DesktopState state;
+  final bool cache;
+  @override
+  State<RecordsDialog> createState() => _RecordsDialogState();
+}
+
+class _RecordsDialogState extends State<RecordsDialog> {
+  DesktopState get state => widget.state;
+  final _selected = <String>{};
+  dynamic _data;
+  String _group = 'done';
+  int _page = 0, _direction = 1;
+  bool _working = false;
+  String? _error;
+  List<dynamic> get entries => widget.cache
+      ? array(_data)
+      : array(object(_data)[_group]).map((path) => [path, path]).toList();
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load(widget.cache ? 'cache' : 'history'));
+  }
+
+  Future<void> _load(String command, [List<dynamic> args = const []]) async {
+    setState(() {
+      _working = true;
+      _error = null;
+    });
+    try {
+      final data = await state.call(command, args);
+      if (!mounted) return;
+      setState(() {
+        _data = data;
+        _page = _page.clamp(0, math.max(0, (entries.length - 1) ~/ 50));
+        _selected.clear();
+      });
+    } catch (error) {
+      if (mounted) setState(() => _error = state._errorText(error));
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
+  }
+
+  Future<void> _remove({bool clear = false}) async {
+    if (!await ask(
+      context,
+      clear ? '清空翻译缓存？' : '${_group == 'ignored' ? '恢复' : '删除'}选中的 ${_selected.length} 条记录？',
+      widget.cache ? '下次处理时会重新翻译。' : '此操作仅更新记录。',
+    ))
+      return;
+    if (!mounted) return;
+    if (widget.cache) {
+      await _load('cache', [clear ? null : _selected.toList(), clear]);
+    } else {
+      await _load('remove_history', [_group, _selected.toList()]);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final all = entries;
+    final pages = math.max(1, (all.length / 50).ceil());
+    final visible = all.skip(_page * 50).take(50).toList();
+    return ListenableBuilder(
+      listenable: state,
+      builder: (context, _) => DialogFrame(
+        title: "${widget.cache ? '翻译缓存' : '处理历史'} · ${all.length} 条",
+        body: SizedBox(
+          height: 390,
+          child: Column(
+            children: [
+              if (!widget.cache)
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(value: 'done', label: Text('已完成')),
+                    ButtonSegment(value: 'ignored', label: Text('已忽略')),
+                  ],
+                  selected: {_group},
+                  onSelectionChanged: _working
+                      ? null
+                      : (value) => setState(() {
+                          _group = value.first;
+                          _direction = _group == 'ignored' ? 1 : -1;
+                          _page = 0;
+                          _selected.clear();
+                        }),
+                ),
+              if (_working) const LinearProgressIndicator(),
+              Expanded(
+                child: ClipRect(
+                  child: AnimatedSwitcher(
+                    duration: motion(context, 210),
+                    transitionBuilder: (child, animation) => FadeTransition(
+                      opacity: animation,
+                      child: SlideTransition(
+                        position: Tween(
+                          begin: Offset(.022 * _direction, 0),
+                          end: Offset.zero,
+                        ).chain(CurveTween(curve: easeOut)).animate(animation),
+                        child: child,
+                      ),
+                    ),
+                    child: visible.isEmpty
+                        ? Center(
+                            key: ValueKey('$_group$_page'),
+                            child: Text(_error ?? (_working ? '正在读取…' : '暂无记录')),
+                          )
+                        : ListView.builder(
+                            key: ValueKey('$_group$_page'),
+                            itemCount: visible.length,
+                            itemBuilder: (_, index) {
+                              final record = array(visible[index]);
+                              final key = record.first.toString();
+                              final value = record.last.toString();
+                              return CheckboxListTile(
+                                dense: true,
+                                controlAffinity: ListTileControlAffinity.leading,
+                                value: _selected.contains(key),
+                                title: Tooltip(
+                                  message: key,
+                                  child: Text(widget.cache ? value : basename(value)),
+                                ),
+                                onChanged: _working
+                                    ? null
+                                    : (checked) => setState(() {
+                                        if (checked!) {
+                                          _selected.add(key);
+                                        } else {
+                                          _selected.remove(key);
+                                        }
+                                      }),
+                              );
+                            },
+                          ),
+                  ),
+                ),
+              ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  PressButton(
+                    '上一页',
+                    action: _page > 0
+                        ? () => setState(() {
+                            _page--;
+                            _direction = -1;
+                          })
+                        : null,
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 9),
+                    child: Text('第 ${_page + 1} / $pages 页'),
+                  ),
+                  PressButton(
+                    '下一页',
+                    action: _page + 1 < pages
+                        ? () => setState(() {
+                            _page++;
+                            _direction = 1;
+                          })
+                        : null,
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          if (widget.cache)
+            PressButton(
+              '清空缓存',
+              quiet: true,
+              action: state.idle && !_working && all.isNotEmpty
+                  ? () => unawaited(_remove(clear: true))
+                  : null,
+            ),
+          PressButton(
+            _group == 'ignored' ? '恢复选中' : '删除选中',
+            action: state.idle && !_working && _selected.isNotEmpty
+                ? () => unawaited(_remove())
+                : null,
+          ),
+        ],
+      ),
+    );
+  }
+}
