@@ -51,7 +51,10 @@ class TestSanitizeSrtForMux(unittest.TestCase):
                 encoding="utf-8",
             )
             from subtitle_app.muxer import _sanitize_srt_for_mux
+            existing = p.with_suffix(".mux.sanitized.srt")
+            existing.write_text("existing")
             result = _sanitize_srt_for_mux(p)
+            self.assertEqual(existing.read_text(), "existing")
             self.assertNotEqual(result, p)  # 必须走净化写出，而不是返回原文件
             cleaned = parse_srt(result)
             self.assertEqual(len(cleaned), 1)
@@ -416,7 +419,8 @@ class TestExtractEmbeddedSubtitle(unittest.TestCase):
             self.assertIn("0:s:0", cmd)
             self.assertIn("-c:s", cmd)
             self.assertIn("srt", cmd)
-            self.assertIn(str(out), cmd)
+            self.assertEqual(Path(cmd[-1]).name, out.name)
+            self.assertFalse(Path(cmd[-1]).exists())
 
     def test_conflict_name_appends_suffix(self):
         """同名 SRT 已存在 → 使用 _extracted1.srt 避免覆盖；再冲突 → _extracted2"""

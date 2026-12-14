@@ -4,6 +4,17 @@
 
 #include "flutter/generated_plugin_registrant.h"
 
+namespace {
+
+bool ReduceMotion() {
+  BOOL animations_enabled = TRUE;
+  return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0,
+                               &animations_enabled, 0) &&
+         !animations_enabled;
+}
+
+}  // namespace
+
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
@@ -25,6 +36,17 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  motion_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "subtitle_tool/windows_motion", &flutter::StandardMethodCodec::GetInstance());
+  motion_channel_->SetMethodCallHandler([](const auto& call, auto result) {
+    if (call.method_name() == "get") {
+      result->Success(flutter::EncodableValue(ReduceMotion()));
+    } else {
+      result->NotImplemented();
+    }
+  });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -40,6 +62,10 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (motion_channel_) {
+    motion_channel_->SetMethodCallHandler(nullptr);
+    motion_channel_.reset();
+  }
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -51,6 +77,10 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == WM_SETTINGCHANGE && motion_channel_) {
+    motion_channel_->InvokeMethod(
+        "changed", std::make_unique<flutter::EncodableValue>(ReduceMotion()));
+  }
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

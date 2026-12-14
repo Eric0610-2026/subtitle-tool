@@ -34,6 +34,17 @@ class TestTimeUtils(unittest.TestCase):
         self.assertTrue(all("时间轴重叠" in issue[3] for issue in issues))
         self.assertIn("此字幕段含未译句（保留原文）", issues[2][3])
 
+    def test_quality_flags_only_nearby_matching_whole_cues(self):
+        blocks = [
+            "1\n00:00:00,000 --> 00:00:02,000\nHello there\n你好",
+            "2\n00:00:02,000 --> 00:00:04,000\nHELLO  there\n你好",
+            "3\n00:00:04,000 --> 00:00:06,000\nHello there\n您好",
+            "4\n00:00:10,000 --> 00:00:12,000\nHello there\n您好",
+        ]
+        issues = check_subtitle_quality(blocks, set(), paired_preview=True)
+        self.assertEqual([issue[0] for issue in issues], [1])
+        self.assertIn("疑似重复字幕", issues[0][3][0])
+
     def test_time_conversions_and_format(self):
         # 秒 → SRT 时间
         self.assertEqual(seconds_to_srt_time(0), "00:00:00,000")

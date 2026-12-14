@@ -262,6 +262,7 @@ def check_subtitle_quality(
     """检查全文，返回问题的块位置、字幕编号、时间轴和提示；不修改原字幕。"""
     issues: Dict[int, Tuple[str, str, List[str]]] = {}
     intervals = []
+    previous = None
     for row, block in enumerate(blocks):
         match = SRT_BLOCK_RE.match(block)
         if not match:
@@ -284,6 +285,14 @@ def check_subtitle_quality(
             messages.append("结束时间不晚于开始时间")
             continue
         intervals.append((start_ms, end_ms, row))
+        # 比较整段（双语时包含两行），只标记相邻且时间接近的后一个段落。
+        normalized = " ".join(text.casefold().split())
+        if previous and normalized:
+            prev_row, prev_start, prev_end, prev_text = previous
+            if (row == prev_row + 1 and prev_start <= start_ms <= prev_end + 2000
+                    and normalized == prev_text):
+                messages.append(f"疑似重复字幕（与第 {row} 段相同）")
+        previous = row, start_ms, end_ms, normalized
         if duration < 0.8:
             messages.append(f"停留太短（{duration:.2f} 秒）")
         segments = text.split("\n", 1) if paired_preview else (text,)
@@ -738,6 +747,31 @@ def is_source_subtitle_stem(candidate: str, media: str) -> bool:
         return False
     suffix = candidate[len(media) + 1:]
     return not any(marker in suffix for marker in ("backup", "bak", "translated", "partial"))
+
+
+def all_media_have_subtitles(jobs: List[Path]) -> bool:
+    """仅用于批次预检。逐目录匹配，实际处理时仍重新查找字幕。"""
+    pending: Dict[Path, set[str]] = {}
+    for job in jobs:
+        if job.suffix.lower() in VIDEO_EXTS or job.suffix.lower() in AUDIO_EXTS:
+            pending.setdefault(job.parent, set()).add(safe_stem(job.name).lower())
+
+    for directory, stems in pending.items():
+        for entry in directory.iterdir():
+            if entry.suffix.lower() not in SUB_EXTS:
+                continue
+            candidate = entry.stem.lower()
+            stems.discard(candidate)
+            # 带点的媒体名也可能是前缀，例如 lesson.1.en.srt。
+            for dot in re.finditer(r"\.", candidate):
+                prefix = candidate[:dot.start()]
+                if prefix in stems and is_source_subtitle_stem(candidate, prefix):
+                    stems.remove(prefix)
+            if not stems:
+                break
+        if stems:
+            return False
+    return True
 
 
 def find_existing_subtitle(video: Path) -> Optional[Path]:

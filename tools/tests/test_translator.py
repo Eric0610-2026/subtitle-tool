@@ -176,6 +176,24 @@ class TestEmbedCancellation(unittest.TestCase):
                 self.assertTrue((self.root / "movie.srt").exists())
                 self.assertEqual(self.media.read_bytes(), b"original video")
 
+    def test_failed_embed_keeps_confirmed_edits(self):
+        edited = "1\n00:00:01,000 --> 00:00:02,000\nedited\n"
+        existing = self.root / "movie.pause_modified.srt"
+        existing.write_text("existing")
+
+        def confirm(event):
+            if event["type"] == "pause_before_embed":
+                event["response"].modified_text = edited
+                event["response"].event.set()
+
+        with patch("subtitle_app.translator.embed_subtitles_to_video", return_value=(None, False)), \
+                patch("subtitle_app.translator._BACKUP_DIR", self.root / "backup"):
+            self.run_translation(confirm)
+        self.assertEqual((self.root / "movie.srt").read_text(), edited)
+        self.assertEqual((self.root / "backup/movie.edited.srt").read_text(), edited)
+        self.assertEqual(existing.read_text(), "existing")
+        self.assertTrue(self.media.exists())
+
     def test_stop_during_embed_or_before_cleanup_preserves_sources(self):
         for stop_at in ("embed", "output", "cleanup"):
             with self.subTest(stop_at=stop_at):
@@ -670,9 +688,7 @@ class TestPassthroughOutputAndProgress(unittest.TestCase):
 
 
 class TestTranslateOnlyMissingSource(unittest.TestCase):
-    """源字幕不存在（如被同批视频任务内嵌后清理）→ 静默跳过，不报翻译失败"""
-
-    def test_missing_source_srt_skips(self):
+    def test_missing_source_srt_does_not_mark_complete(self):
         from subtitle_app.translator import translate_only
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
@@ -684,17 +700,10 @@ class TestTranslateOnlyMissingSource(unittest.TestCase):
                     "_is_stopped": lambda: False,
                     "_bump_translated": lambda cache: bumped.append(cache)}
             posts = []
-            translate_only(missing, d, item, 0, 1, opts, posts.append)
-            # 不发 error，有跳过 WARNING 日志
-            types = [p["type"] for p in posts]
-            self.assertNotIn("error", types)
-            warns = [p for p in posts
-                     if p["type"] == "log" and p.get("level") == "WARNING"]
-            self.assertTrue(warns, "应记录跳过原因")
-            # 视为已完成：bump 翻译计数 + 记录进度，避免下次反复尝试
-            self.assertEqual(bumped, [0])
-            progress_file = d / "cache" / ".subtitle_ignore.json"
-            self.assertTrue(progress_file.exists(), "跳过也应记录进度")
+            with self.assertRaises(FileNotFoundError):
+                translate_only(missing, d, item, 0, 1, opts, posts.append)
+            self.assertEqual(bumped, [])
+            self.assertFalse((d / "cache" / ".subtitle_ignore.json").exists())
 
 
 class TestPreviewTranslation(unittest.TestCase):

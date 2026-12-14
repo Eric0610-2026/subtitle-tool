@@ -112,6 +112,9 @@ class Transcriber:
         """手动卸载模型，释放显存。供 UI 手工卸载按钮和 app 退出时调用。"""
         with _model_load_lock, self._cache_lock:
             self._cached_auto_lang = None
+            # 纯外挂字幕批次无需为释放空缓存而加载 torch 和初始化 CUDA。
+            if not self._model_cache:
+                return
             self._model_cache.clear()
         gc.collect()
         try:
@@ -284,6 +287,7 @@ class Transcriber:
 
     def transcribe_video(self, video: Path, output_dir: Path, opts: dict) -> Tuple[Path, str]:
         post = opts["post"]
+        checkpoint = opts.get("_is_stopped") or self.stop_check
         ffmpeg = opts["_ffmpeg"]
         ffprobe = opts.get("_ffprobe")
         model_dir = Path(opts["model_dir"])
@@ -335,6 +339,8 @@ class Transcriber:
             blocks: List[SubtitleBlock] = list(completed_blocks)
             try:
                 duration = self.get_duration(video, ffprobe) if ffprobe else 0.0
+                if checkpoint and checkpoint():
+                    raise RuntimeError("用户停止")
                 if extract_audio and not is_audio:
                     weights = self._estimate_weights(duration, model_dir)
                     total_w = sum(weights.values())
@@ -346,7 +352,7 @@ class Transcriber:
                         video, ffmpeg, duration, audio_path,
                         make_post_mapper(post, 0, e_end))
                     post({"type": "log", "message": f"音频提取完成（{fmt_duration(last_progress_time)}）", "level": "INFO"})
-                    if self.stop_check and self.stop_check():
+                    if checkpoint and checkpoint():
                         raise RuntimeError("用户停止")
                 elif extract_audio and is_audio:
                     post({"type": "log", "message": "音频文件，转换为标准格式...", "level": "INFO"})
@@ -367,6 +373,8 @@ class Transcriber:
                     t_start = 0
                     weights = None
 
+                if checkpoint and checkpoint():
+                    raise RuntimeError("用户停止")
                 # ── 断点续转：裁剪音频（从已转写位置之后开始）──
                 if checkpoint_enabled and resume_offset > 0.0:
                     if not ffmpeg:
@@ -415,7 +423,7 @@ class Transcriber:
                                   "message": f"音频已裁剪：从 {fmt_duration(resume_offset)} 开始",
                                   "level": "INFO"})
 
-                if self.stop_check and self.stop_check():
+                if checkpoint and checkpoint():
                     raise RuntimeError("用户停止")
                 if not resume_offset:
                     completed_blocks.clear()
@@ -424,6 +432,8 @@ class Transcriber:
                 model = self.load_whisper_model(
                     model_dir, device, compute_type, post)
 
+                if checkpoint and checkpoint():
+                    raise RuntimeError("用户停止")
                 t_post = make_post_mapper(post, t_start, 100)
                 t_post({"type": "log", "message": "开始转写...", "level": "INFO"})
                 t_post({"type": "progress", "percent": 0, "stage": "转写中", "detail": "正在转写，请稍候..."})
@@ -482,7 +492,7 @@ class Transcriber:
                         f"{b.index}\n{b.timing}\n{b.text}" for b in completed_blocks[:PREVIEW_BLOCK_LIMIT])})
                 prev_end = resume_offset
                 for seg in segments:
-                    if self.stop_check and self.stop_check():
+                    if checkpoint and checkpoint():
                         # 公共异常处理保存 checkpoint，避免停止时重复写盘。
                         raise RuntimeError("用户停止")
                     # ── 跳过空文本的 segment（Whisper 在长静音段偶发输出空 seg）──
@@ -521,7 +531,7 @@ class Transcriber:
                             Transcriber._write_partial_srt(partial_srt, blocks)
                         except OSError as e:
                             logger.warning("断点写入失败: %s", e)
-                if self.stop_check and self.stop_check():
+                if checkpoint and checkpoint():
                     raise RuntimeError("用户停止")
                 sanitize_blocks(blocks)
                 blocks = split_long_blocks(blocks)

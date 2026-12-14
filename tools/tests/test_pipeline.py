@@ -272,14 +272,32 @@ class TestTranscribeStage(unittest.TestCase):
             self.assertIsNotNone(result, "mkv 输入本身不得被当作完成标记跳过")
             mock_transcriber.transcribe_video.assert_called_once()
 
-        # {stem}_subbed.mkv 存在（真实内嵌产物）→ 判定已完成，跳过
+        # 空文件、有字幕但时长不符、缺少历史记录都不能触发跳过。
+        with tempfile.TemporaryDirectory() as d:
+            item = Path(d) / "test.mkv"
+            item.touch()
+            marker = item.with_name("test_subbed.mkv")
+            for size, recorded, duration_ok in [(0, True, True), (2048, True, False), (2048, False, True)]:
+                marker.write_bytes(b"x" * size)
+                mock_find_tool.side_effect = ["ffmpeg", "ffprobe"]
+                opts = {**self.base_opts, "skip_completed": True,
+                        "_completed_paths": {item.resolve()} if recorded else set()}
+                with self.subTest(size=size, recorded=recorded, duration_ok=duration_ok), \
+                        patch("subtitle_app.muxer._probe_first_sub_stream", return_value={"codec_name": "subrip"}), \
+                        patch("subtitle_app.muxer._verify_duration", return_value=(duration_ok, "")):
+                    self.assertIsNotNone(self.w._transcribe_stage(item, 1, 1, opts))
+
+        # 有完成记录且 {stem}_subbed.mkv 验证通过，判定已完成，跳过
         mock_find_tool.side_effect = ["/usr/bin/ffmpeg", "/usr/bin/ffprobe"]
         with tempfile.TemporaryDirectory() as d:
             item = Path(d) / "test.mkv"
             item.write_bytes(b"")
-            (Path(d) / "test_subbed.mkv").write_bytes(b"")
+            (Path(d) / "test_subbed.mkv").write_bytes(b"x" * 2048)
             opts = {**self.base_opts, "skip_completed": True}
-            result = self.w._transcribe_stage(item, 1, 1, opts)
+            opts["_completed_paths"] = {item.resolve()}
+            with patch("subtitle_app.muxer._probe_first_sub_stream", return_value={"codec_name": "subrip"}), \
+                    patch("subtitle_app.muxer._verify_duration", return_value=(True, "")):
+                result = self.w._transcribe_stage(item, 1, 1, opts)
             self.assertIsNone(result)
 
     @patch("subtitle_app.pipeline.find_tool")
@@ -321,11 +339,14 @@ class TestTranscribeStage(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             item = Path(d) / "test.mp4"
             item.write_text("fake", encoding="utf-8")
-            (Path(d) / "test.mkv").write_bytes(b"")  # 完成标记
+            (Path(d) / "test.mkv").write_bytes(b"x" * 2048)  # 完成标记
             other_state = Path(d) / "other.translate_state.json"
             other_state.write_text('{"done": {"0": "hi"}}', encoding="utf-8")
             opts = {**self.base_opts, "skip_completed": True}
-            result = self.w._transcribe_stage(item, 1, 1, opts)
+            opts["_completed_paths"] = {item.resolve()}
+            with patch("subtitle_app.muxer._probe_first_sub_stream", return_value={"codec_name": "subrip"}), \
+                    patch("subtitle_app.muxer._verify_duration", return_value=(True, "")):
+                result = self.w._transcribe_stage(item, 1, 1, opts)
             self.assertIsNone(result)  # 已完成，跳过
         skips = [c[0][0] for c in self.post.call_args_list
                  if c[0][0].get("message", "").startswith("跳过")]

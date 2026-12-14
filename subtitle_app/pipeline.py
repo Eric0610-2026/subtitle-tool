@@ -15,9 +15,10 @@ from typing import Callable, List, Optional, Tuple
 
 from .srt_utils import (
     VIDEO_EXTS, AUDIO_EXTS, SUB_EXTS, safe_stem,
-    find_existing_subtitle, find_tool,
-    IGNORE_FILE, is_source_subtitle_stem,
+    all_media_have_subtitles, find_existing_subtitle, find_tool,
+    IGNORE_FILE, is_source_subtitle_stem, parse_srt,
 )
+from .muxer import valid_retry_video
 from .transcriber import Transcriber
 from .translation import TranslationStopped
 from .translator import translate_stage
@@ -25,12 +26,12 @@ from .translator import translate_stage
 logger = logging.getLogger(__name__)
 
 
-def _is_resume_srt_candidate(f2: Path, stem: str, final_srt: Path) -> bool:
-    """断点续翻的源字幕候选：与视频同 stem（或带语言后缀），
-    排除备份/译文/断点文件与最终输出本身，避免拿别的视频的字幕续翻"""
-    if f2.resolve() == final_srt.resolve():
-        return False
-    return is_source_subtitle_stem(f2.stem, stem)
+def _find_resume_subtitle(final_srt: Path) -> Optional[Path]:
+    """选择原文字幕，排除最终输出及指向它的链接。"""
+    target = final_srt.resolve()
+    return min((path for path in final_srt.parent.glob("*.srt")
+                if is_source_subtitle_stem(path.stem, final_srt.stem)
+                and path.resolve() != target), default=None)
 
 
 class SubtitleWorker:
@@ -207,6 +208,7 @@ class SubtitleWorker:
         post = opts["post"]
         total = len(jobs)
         translate_errors: List[Tuple[str, Exception, str]] = []
+        checkpoint = opts.get("_is_stopped")
 
         # ── 阶段 1：全部转写 ──
         # 仅当确有文件需要真正转写时才清理本地翻译服务
@@ -217,8 +219,9 @@ class SubtitleWorker:
         results: List[dict] = []
         transcribe_failures: List[str] = []
         for idx, item in enumerate(jobs, 1):
-            if self.stop_requested:
+            if self.stop_requested or (checkpoint and checkpoint()):
                 break
+            post({"type": "file_started", "path": str(item)})
             try:
                 result = self._transcribe_stage(item, idx, total, opts)
             except Exception as e:
@@ -227,10 +230,12 @@ class SubtitleWorker:
                 tb = traceback.format_exc()
                 logger.error("转写出错 %s: %s\n%s", item.name, e, tb)
                 transcribe_failures.append(item.name)
+                post({"type": "file_failed", "path": str(item), "reason": f"转写失败：{e}"})
                 post({"type": "log", "message": f"❌ 转写失败（已跳过，继续下一个）: {item.name} — {e}",
                       "level": "ERROR", "trace": tb})
                 continue
             if result is not None:
+                post({"type": "file_waiting", "path": str(item)})
                 results.append(result)
         if self.stop_requested:
             try:
@@ -262,8 +267,9 @@ class SubtitleWorker:
         # ── 阶段 2：全部翻译 + 自动嵌入（顺序执行，逐文件预览暂停可用）──
         stage_opts = dict(opts)
         for r in results:
-            if self.stop_requested:
+            if self.stop_requested or (checkpoint and checkpoint()):
                 break
+            post({"type": "file_started", "path": str(r["item"])})
             try:
                 self._translate_stage(r, stage_opts, post)
             except TranslationStopped:
@@ -273,6 +279,7 @@ class SubtitleWorker:
                 name = r["item"].name
                 logger.error("翻译任务异常 %s: %s\n%s", name, e, tb)
                 translate_errors.append((name, e, tb))
+                post({"type": "file_failed", "path": str(r["item"]), "reason": f"翻译或输出失败：{e}"})
                 post({"type": "log", "message": f"❌ 翻译失败（已跳过）: {name} — {e}",
                       "level": "ERROR", "trace": tb})
 
@@ -291,7 +298,7 @@ class SubtitleWorker:
         if translate_errors:
             fail_parts.append(f"{len(translate_errors)} 个文件翻译失败")
         if fail_parts:
-            post({"type": "done",
+            post({"type": "done", "failed": True,
                   "message": f"任务处理完成，{'、'.join(fail_parts)}（已跳过，详见日志）"})
         else:
             post({"type": "done", "message": "所有任务处理完成！"})
@@ -303,13 +310,7 @@ class SubtitleWorker:
         纯字幕批（或媒体都已有同名外挂字幕）不需要 Whisper，
         不必为此杀掉正在运行的本地翻译服务再重启（模型加载 10~60 秒）。
         """
-        for j in jobs:
-            ext = j.suffix.lower()
-            if ext not in VIDEO_EXTS and ext not in AUDIO_EXTS:
-                continue
-            if find_existing_subtitle(j) is None:
-                return True
-        return False
+        return not all_media_have_subtitles(jobs)
 
     def _prepare_transcribe_phase(self, opts: dict, post: Callable) -> None:
         """确需转写时关闭本地 Hy-MT2，包括经身份核实的外部服务，为 Whisper 腾显存。"""
@@ -354,20 +355,12 @@ class SubtitleWorker:
             output_dir = item.parent
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        final_srt = output_dir / f"{safe_stem(item.name)}.srt"
+        stem = safe_stem(item.name)
+        final_srt = output_dir / f"{stem}.srt"
 
         if skip_completed:
-            stem = safe_stem(item.name)
-            state_files = []
-            if output_dir and output_dir.exists():
-                for sf in output_dir.glob("*.translate_state.json"):
-                    if sf.stem.startswith(stem + "."):
-                        state_files.append(sf)
-            if item.parent.exists() and item.parent != output_dir:
-                for sf in item.parent.glob("*.translate_state.json"):
-                    if sf.stem.startswith(stem + ".") and sf not in state_files:
-                        state_files.append(sf)
-            has_state = len(state_files) > 0
+            has_state = any(sf.stem.lower().startswith(stem.lower() + ".")
+                            for sf in output_dir.glob("*.translate_state.json"))
             # 完成标记：视频看内嵌产物 .mkv，音频看翻译产物 {stem}.srt。
             # 字幕文件的输出与输入同名（{stem}.srt 就是输入本身），存在性无法
             # 区分"已完成"，一律不按文件存在跳过，避免断点续翻把待翻译的字幕误跳过。
@@ -375,12 +368,22 @@ class SubtitleWorker:
             # 若用 {stem}.mkv 作标记会指向输入文件本身——必然存在 → 误判"已完成"。
             if is_video:
                 if item.suffix.lower() == ".mkv":
-                    done_marker = output_dir / f"{safe_stem(item.name)}_subbed.mkv"
+                    done_marker = output_dir / f"{stem}_subbed.mkv"
                 else:
-                    done_marker = output_dir / f"{safe_stem(item.name)}.mkv"
+                    done_marker = output_dir / f"{stem}.mkv"
             else:
                 done_marker = final_srt if is_audio else None
-            if done_marker is not None and done_marker.exists() and not has_state:
+            completed = False
+            if (not has_state and done_marker is not None and done_marker.is_file()
+                    and item.resolve() in opts.get("_completed_paths", ())):
+                try:
+                    if is_video:
+                        completed = valid_retry_video(item, done_marker, ffmpeg, ffprobe)
+                    else:
+                        completed = any(block.text.strip() for block in parse_srt(done_marker))
+                except (OSError, ValueError, RuntimeError) as error:
+                    logger.warning("无法验证已有输出 %s: %s", done_marker, error)
+            if completed:
                 file_post({"type": "log", "message": f"跳过：{item.name} 已完成", "level": "INFO"})
                 file_post({"type": "progress", "percent": 100, "stage": "跳过",
                            "detail": "已完成，跳过", "total": total, "cache": 0})
@@ -389,7 +392,7 @@ class SubtitleWorker:
                 self._bump_counter("translated")
                 self._post_counter(file_post, total)
                 file_post({"type": "current", "message": f"[{idx}/{total}] 跳过：{item.name}"})
-                file_post({"type": "file_completed", "path": str(item)})
+                file_post({"type": "file_completed", "path": str(item), "skipped": True, "output": str(done_marker)})
                 return None
             src_srt_for_retry: Optional[Path] = None
             if has_state:
@@ -398,15 +401,7 @@ class SubtitleWorker:
                     # 字幕文件的"原文字幕"就是输入文件本身
                     src_srt_for_retry = item
                 else:
-                    for f2 in sorted(output_dir.glob("*.srt")):
-                        if _is_resume_srt_candidate(f2, stem, final_srt):
-                            src_srt_for_retry = f2
-                            break
-                    if not src_srt_for_retry:
-                        for f2 in sorted(item.parent.glob("*.srt")):
-                            if _is_resume_srt_candidate(f2, stem, final_srt):
-                                src_srt_for_retry = f2
-                                break
+                    src_srt_for_retry = _find_resume_subtitle(final_srt)
                 if src_srt_for_retry:
                     file_post({"type": "file_mode", "needs_transcribe": False, "idx": idx})
                     file_post({"type": "log", "message": f"恢复翻译：使用已有字幕 {src_srt_for_retry.name}", "level": "INFO"})

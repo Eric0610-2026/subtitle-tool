@@ -17,6 +17,8 @@ class DialogFrame extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Dialog(
+    insetAnimationDuration: _Motion.duration(context, _Motion.feedback),
+    insetAnimationCurve: _Motion.standard,
     insetPadding: const EdgeInsets.all(28),
     clipBehavior: Clip.antiAlias,
     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
@@ -590,12 +592,21 @@ class EditorDialog extends StatefulWidget {
   State<EditorDialog> createState() => _EditorDialogState();
 }
 
+List<String> _paginate(List<String> blocks, int size) => [
+  for (var start = 0; start < blocks.length; start += size)
+    blocks.sublist(start, math.min(blocks.length, start + size)).join('\n\n'),
+];
+
+Future<List<String>> _paginateLarge(List<String> blocks, int size) =>
+    Isolate.run(() => _paginate(blocks, size));
+
 class _EditorDialogState extends State<EditorDialog> {
   DesktopState get state => widget.state;
   final _editor = TextEditingController();
   final _find = TextEditingController();
   final _pageField = TextEditingController(text: '1');
   final _focus = FocusNode();
+  final _editorScroll = ScrollController();
   final _pages = <String>[];
   List<dynamic>? _issues;
   List<dynamic> _fallback = [];
@@ -616,6 +627,7 @@ class _EditorDialogState extends State<EditorDialog> {
     _find.dispose();
     _pageField.dispose();
     _focus.dispose();
+    _editorScroll.dispose();
     super.dispose();
   }
 
@@ -636,15 +648,21 @@ class _EditorDialogState extends State<EditorDialog> {
         ]),
       );
       if (!mounted) return;
+      final pageSize = size ?? _size;
+      final blocks = array(result['blocks']).cast<String>();
+      final pages = !rebuild
+          ? const <String>[]
+          : text.length >= 64 * 1024
+          ? await _paginateLarge(blocks, pageSize)
+          : _paginate(blocks, pageSize);
+      if (!mounted) return;
       setState(() {
         if (rebuild) {
           final index = _page * _size;
-          if (size != null) _size = size;
-          final blocks = array(result['blocks']).cast<String>();
-          _pages.clear();
-          for (var start = 0; start < blocks.length; start += _size) {
-            _pages.add(blocks.sublist(start, math.min(blocks.length, start + _size)).join('\n\n'));
-          }
+          _size = pageSize;
+          _pages
+            ..clear()
+            ..addAll(pages);
           if (_pages.isEmpty) _pages.add(result['text'] as String? ?? text);
           _showPage(index ~/ _size);
         }
@@ -673,7 +691,11 @@ class _EditorDialogState extends State<EditorDialog> {
     if (_pages.isEmpty) return;
     _page = page.clamp(0, _pages.length - 1);
     _pageField.text = '${_page + 1}';
-    _editor.text = _pages[_page];
+    _editor.value = TextEditingValue(
+      text: _pages[_page],
+      selection: const TextSelection.collapsed(offset: 0),
+    );
+    if (_editorScroll.hasClients) _editorScroll.jumpTo(0);
   }
 
   void _go(int page) {
@@ -707,10 +729,10 @@ class _EditorDialogState extends State<EditorDialog> {
   }
 
   void _jumpIssue(dynamic raw) {
-    final number = array(raw).first as int;
-    _go((number - 1) ~/ _size);
+    final row = array(raw).first as int;
+    _go(row ~/ _size);
     final blocks = PreviewData._timing.allMatches(_editor.text).toList();
-    final index = (number - 1) % _size;
+    final index = row % _size;
     if (index < blocks.length) _select(blocks[index].start, blocks[index].end);
   }
 
@@ -731,7 +753,11 @@ class _EditorDialogState extends State<EditorDialog> {
     body: SizedBox(
       height: 520,
       child: _loading
-          ? const Center(child: CircularProgressIndicator())
+          ? Center(
+              child: _Motion.enabled(context)
+                  ? const CircularProgressIndicator(semanticsLabel: '正在读取…')
+                  : const Text('正在读取…'),
+            )
           : Column(
               children: [
                 Wrap(
@@ -774,34 +800,25 @@ class _EditorDialogState extends State<EditorDialog> {
                 ),
                 const SizedBox(height: 9),
                 Expanded(
-                  child: ClipRect(
-                    child: TweenAnimationBuilder<double>(
-                      key: ValueKey(_page),
-                      tween: Tween(begin: 0, end: 1),
-                      duration: motion(context, _pageDirection == 0 ? 0 : 190),
-                      curve: easeOut,
-                      builder: (_, value, child) => Opacity(
-                        opacity: .65 + .35 * value,
-                        child: Transform.translate(
-                          offset: Offset(_pageDirection * 8 * (1 - value), 0),
-                          child: child,
-                        ),
+                  child: _MotionReveal(
+                    onMount: true,
+                    trigger: _page,
+                    offset: Offset(_pageDirection * 8, 0),
+                    child: TextField(
+                      controller: _editor,
+                      focusNode: _focus,
+                      scrollController: _editorScroll,
+                      expands: true,
+                      minLines: null,
+                      maxLines: null,
+                      textAlignVertical: TextAlignVertical.top,
+                      style: const TextStyle(
+                        fontFamily: 'Consolas',
+                        fontFamilyFallback: ['Microsoft YaHei UI'],
                       ),
-                      child: TextField(
-                        controller: _editor,
-                        focusNode: _focus,
-                        expands: true,
-                        minLines: null,
-                        maxLines: null,
-                        textAlignVertical: TextAlignVertical.top,
-                        style: const TextStyle(
-                          fontFamily: 'Consolas',
-                          fontFamilyFallback: ['Microsoft YaHei UI'],
-                        ),
-                        decoration: const InputDecoration(
-                          labelText: '当前页字幕',
-                          alignLabelWithHint: true,
-                        ),
+                      decoration: const InputDecoration(
+                        labelText: '当前页字幕',
+                        alignLabelWithHint: true,
                       ),
                     ),
                   ),
@@ -817,8 +834,8 @@ class _EditorDialogState extends State<EditorDialog> {
                           final issue = array(issues[index]);
                           return ListTile(
                             dense: true,
-                            title: Text('第 ${issue[0]} 段 · ${issue[1]}'),
-                            subtitle: Text(array(issue[2]).join('、')),
+                            title: Text('第 ${(issue[0] as int) + 1} 段 · ${issue[2]}'),
+                            subtitle: Text(array(issue[3]).join('、')),
                             onTap: () => _jumpIssue(issue),
                           );
                         },
@@ -1172,28 +1189,26 @@ class _RecordsDialogState extends State<RecordsDialog> {
                           _selected.clear();
                         }),
                 ),
-              if (_working) const LinearProgressIndicator(),
+              SizedBox(
+                height: 4,
+                child: _working
+                    ? LinearProgressIndicator(
+                        value: _Motion.enabled(context) ? null : 1,
+                        semanticsLabel: '正在读取…',
+                        semanticsValue: '进度未知',
+                        borderRadius: BorderRadius.circular(4),
+                      )
+                    : null,
+              ),
               Expanded(
                 child: ClipRect(
-                  child: AnimatedSwitcher(
-                    duration: motion(context, 210),
-                    transitionBuilder: (child, animation) => FadeTransition(
-                      opacity: animation,
-                      child: SlideTransition(
-                        position: Tween(
-                          begin: Offset(.022 * _direction, 0),
-                          end: Offset.zero,
-                        ).chain(CurveTween(curve: easeOut)).animate(animation),
-                        child: child,
-                      ),
-                    ),
+                  child: _MotionReveal(
+                    trigger: (_group, _page, visible.isEmpty),
+                    offset: Offset(visible.isEmpty ? 0 : _direction * 8, 0),
                     child: visible.isEmpty
-                        ? Center(
-                            key: ValueKey('$_group$_page'),
-                            child: Text(_error ?? (_working ? '正在读取…' : '暂无记录')),
-                          )
+                        ? Center(child: Text(_error ?? (_working ? '正在读取…' : '暂无记录')))
                         : ListView.builder(
-                            key: ValueKey('$_group$_page'),
+                            key: ValueKey((_group, _page)),
                             itemCount: visible.length,
                             itemBuilder: (_, index) {
                               final record = array(visible[index]);
@@ -1266,6 +1281,70 @@ class _RecordsDialogState extends State<RecordsDialog> {
             action: state.idle && !_working && _selected.isNotEmpty
                 ? () => unawaited(_remove())
                 : null,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class ResultsDialog extends StatelessWidget {
+  const ResultsDialog(this.summary, {super.key});
+  final Json summary;
+
+  @override
+  Widget build(BuildContext context) {
+    final rows = array(summary['rows']).map(object).toList();
+    final theme = Theme.of(context);
+    final kind = const {'pipeline': '主队列', 'embed': '嵌入字幕', 'extract': '提取字幕'}[summary['kind']];
+    final counts = [
+      for (final status in ['成功', '失败', '跳过', '已停止'])
+        '$status ${rows.where((row) => row['status'] == status).length}',
+    ];
+    return DialogFrame(
+      title: '最近一轮处理结果',
+      width: 760,
+      body: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('$kind  ·  ${summary['started']}  ·  共 ${rows.length} 个文件'),
+          const SizedBox(height: 8),
+          Text(counts.join('     '), style: theme.textTheme.titleMedium),
+          const SizedBox(height: 12),
+          Flexible(
+            child: ListView.separated(
+              shrinkWrap: true,
+              itemCount: rows.length,
+              separatorBuilder: (_, _) => const Divider(height: 16),
+              itemBuilder: (context, index) {
+                final row = rows[index];
+                final path = row['path'].toString();
+                final status = row['status'];
+                final reason = row['reason']?.toString() ?? '';
+                final color = status == '失败' ? theme.colorScheme.error : theme.colorScheme.primary;
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Text('$status', style: theme.textTheme.labelLarge?.copyWith(color: color)),
+                        const SizedBox(width: 12),
+                        Expanded(child: Text(p.basename(path), overflow: TextOverflow.ellipsis)),
+                        const SizedBox(width: 10),
+                        Text('${row['elapsed']}', style: theme.textTheme.bodySmall),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    SelectableText('来源  $path', style: theme.textTheme.bodySmall),
+                    for (final output in array(row['outputs']))
+                      SelectableText('输出  $output', style: theme.textTheme.bodySmall),
+                    if (reason.isNotEmpty)
+                      SelectableText(reason, style: theme.textTheme.bodySmall?.copyWith(color: color)),
+                  ],
+                );
+              },
+            ),
           ),
         ],
       ),

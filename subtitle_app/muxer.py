@@ -18,6 +18,11 @@ from .srt_utils import parse_srt, write_srt, sanitize_blocks
 logger = logging.getLogger(__name__)
 
 
+def _temporary_output(directory: Path, suffix: str) -> Path:
+    with tempfile.NamedTemporaryFile(dir=directory, suffix=suffix, delete=False) as file:
+        return Path(file.name)
+
+
 def _sanitize_srt_for_mux(srt_path: Path) -> Path:
     """内嵌前净化 SRT 时间戳，作为转写端净化的兜底（应对手动/历史字幕文件）。
 
@@ -35,8 +40,12 @@ def _sanitize_srt_for_mux(srt_path: Path) -> Path:
     # 若只用 zip 比较公共前缀，末尾空块被过滤时会被误判为"未变化"而跳过净化。
     if len(before) == len(blocks) and all(times == (b.start, b.end) for times, b in zip(before, blocks)):
         return srt_path
-    out = srt_path.parent / (srt_path.stem + ".mux.sanitized.srt")
-    write_srt(out, blocks, [b.text for b in blocks])
+    out = _temporary_output(srt_path.parent, ".mux.sanitized.srt")
+    try:
+        write_srt(out, blocks, [b.text for b in blocks])
+    except Exception:
+        _cleanup_file(out)
+        raise
     return out
 
 
@@ -97,13 +106,13 @@ def _probe_duration(path: Path, ffprobe_bin: Optional[str]) -> Optional[float]:
 
 
 def _verify_duration(video_path: Path, mkv_path: Path,
-                     ffmpeg_bin: str) -> Tuple[bool, str]:
+                     ffmpeg_bin: str, ffprobe: Optional[str] = None) -> Tuple[bool, str]:
     """验证输出 MKV 时长，返回 (passed, detail_message)。
 
     passed=True 表示双向时长差在严格容器容差内。
     passed=False 表示时长异常或无法验证，严禁删除原文件。
     """
-    ffprobe = _find_sibling_probe(ffmpeg_bin)
+    ffprobe = ffprobe or _find_sibling_probe(ffmpeg_bin)
     if not ffprobe:
         return False, "无法找到 ffprobe，跳过时长验证"
     src_dur = _probe_duration(video_path, ffprobe)
@@ -161,9 +170,7 @@ def _remux_ts_to_mkv(ffmpeg_bin: str, ts_path: Path, post: Callable,
     但实际视频/音频包已全部复制，内嵌步骤会重算时间戳恢复真实时长。
     返回临时 .mkv 路径，调用方负责清理。
     """
-    mkv_temp = ts_path.with_suffix(".remux.tmp.mkv")
-    if mkv_temp.exists():
-        mkv_temp = ts_path.parent / f"{ts_path.stem}.remux.{os.getpid()}.tmp.mkv"
+    mkv_temp = _temporary_output(ts_path.parent, ".remux.tmp.mkv")
 
     cmd = [ffmpeg_bin, "-y",
            "-fflags", "+genpts",
@@ -242,7 +249,7 @@ def _run_ffmpeg(cmd: list[str], post: Callable, timeout: int,
 
 
 def embed_subtitles_to_video(video_path: Path, srt_path: Path, ffmpeg_bin: str, post: Callable,
-                              register_proc=None, unregister_proc=None) -> Tuple[Optional[Path], bool]:
+                              register_proc=None, unregister_proc=None, stop_check=None) -> Tuple[Optional[Path], bool]:
     """将 SRT 软内嵌到 MKV 容器（不重编码视频/音频）。
 
     返回 (mkv_path, is_trustworthy)：
@@ -282,6 +289,8 @@ def embed_subtitles_to_video(video_path: Path, srt_path: Path, ffmpeg_bin: str, 
                 post({"type": "log", "message": "重封装失败，尝试直接内嵌原始 .ts", "level": "WARNING"})
 
         # 输出文件名始终基于原始视频名，不基于 remux 临时文件
+        if stop_check and stop_check():
+            return None, False
         mkv_path = video_path.with_suffix(".mkv")
         if mkv_path.exists():
             mkv_path = video_path.parent / f"{video_path.stem}_subbed.mkv"
@@ -317,6 +326,8 @@ def embed_subtitles_to_video(video_path: Path, srt_path: Path, ffmpeg_bin: str, 
             return _verify_and_return(video_path, mkv_path, ffmpeg_bin, post,
                                       "ffmpeg 异常退出，已生成的 MKV 仅供检查，保留原文件", "WARNING", process_ok=False)
 
+        if stop_check and stop_check():
+            return None, False
         # ── 降级重试：加 -fflags +genpts ──
         post({"type": "log", "message": "尝试降级命令重试（+genpts）...", "level": "INFO"})
         fallback_cmd = [ffmpeg_bin, "-y",
@@ -429,6 +440,14 @@ def _probe_first_sub_stream(ffprobe_bin: Optional[str], video_path: Path) -> Opt
         return None
 
 
+def valid_retry_video(source: Path, output: Path, ffmpeg: str, ffprobe: str) -> bool:
+    if output.stat().st_size <= _MKV_MIN_SIZE:
+        return False
+    stream = _probe_first_sub_stream(ffprobe, output)
+    return bool(stream and stream["codec_name"] == "subrip"
+                and _verify_duration(source, output, ffmpeg, ffprobe)[0])
+
+
 def extract_embedded_subtitle(video_path: Path, ffmpeg_bin: str, post: Callable,
                               register_proc=None, unregister_proc=None) -> Tuple[Optional[Path], str]:
     """从视频文件（通常是 MKV）提取第一个字幕流为独立 SRT 文件。
@@ -467,34 +486,30 @@ def extract_embedded_subtitle(video_path: Path, ffmpeg_bin: str, post: Callable,
         out_srt = video_path.parent / f"{stem}_extracted{n}.srt"
 
     lang = (stream_info or {}).get("language", "")
-    cmd = [ffmpeg_bin, "-y",
-           "-i", str(video_path),
-           "-map", "0:s:0",
-           "-c:s", "srt",
-           str(out_srt)]
-    cmd_str = " ".join(str(a) for a in cmd)
     lang_desc = f"（语言: {lang}）" if lang else ""
     post({"type": "log", "message": f"提取字幕流到 {out_srt.name} {lang_desc}...", "level": "INFO"})
 
-    result = _run_ffmpeg(cmd, post, cfg.translation.embed_timeout,
-                         register_proc, unregister_proc,
-                         timeout_msg=f"提取字幕超时（ffmpeg 超过 {cfg.translation.embed_timeout}s）")
-    if result is None:
-        if out_srt.exists() and out_srt.stat().st_size > 0:
-            return out_srt, "提取超时但 SRT 已生成"
-        return None, "提取超时，未生成 SRT 文件"
-
-    proc, _, stderr = result
-    if proc.returncode == 0 and out_srt.exists() and out_srt.stat().st_size > 0:
-        return out_srt, f"提取完成: {out_srt.name}"
-
-    _log_ffmpeg_error(post, cmd_str, proc, stderr)
-    # ffmpeg 返回非零但 SRT 已生成 → 容忍（部分流可能被截断）
-    if out_srt.exists() and out_srt.stat().st_size > 0:
-        return out_srt, f"ffmpeg 返回非零但 SRT 已生成: {out_srt.name}"
-    if out_srt.exists():
-        out_srt.unlink(missing_ok=True)
-    return None, "提取失败，请查看日志"
+    # 隔离未完成的提取，避免被后续任务当作同名外挂字幕。
+    with tempfile.TemporaryDirectory(prefix=".subtitle_extract_", dir=out_srt.parent) as directory:
+        candidate = Path(directory) / out_srt.name
+        cmd = [ffmpeg_bin, "-y", "-i", str(video_path),
+               "-map", "0:s:0", "-c:s", "srt", str(candidate)]
+        result = _run_ffmpeg(cmd, post, cfg.translation.embed_timeout,
+                             register_proc, unregister_proc,
+                             timeout_msg=f"提取字幕超时（ffmpeg 超过 {cfg.translation.embed_timeout}s）")
+        if result is None:
+            return None, "提取超时，已保留原视频"
+        proc, _, stderr = result
+        if proc.returncode != 0:
+            _log_ffmpeg_error(post, " ".join(cmd), proc, stderr)
+            return None, "提取失败，请查看日志"
+        try:
+            if not any(block.text.strip() for block in parse_srt(candidate)):
+                return None, "提取失败，未生成有效字幕"
+            candidate.rename(out_srt)
+        except (OSError, ValueError, RuntimeError) as error:
+            return None, f"提取失败：{error}"
+    return out_srt, f"提取完成: {out_srt.name}"
 
 
 # ── MKV → MP4 转换（不带字幕）──
@@ -534,7 +549,7 @@ def _next_mp4_path(video_path: Path) -> Path:
 
 
 def _strip_mp4_subs(video_path: Path, ffmpeg_bin: str, post: Callable,
-                    register_proc=None, unregister_proc=None) -> Tuple[Optional[Path], bool]:
+                    register_proc=None, unregister_proc=None, stop_check=None) -> Tuple[Optional[Path], bool]:
     """源已是 MP4：若带内嵌字幕（mov_text 等），重封装为无字幕 MP4 并原子替换原文件。
 
     返回 (video_path, True)：替换成功且时长验证通过（原文件已为无字幕版本）；
@@ -547,12 +562,14 @@ def _strip_mp4_subs(video_path: Path, ffmpeg_bin: str, post: Callable,
         return video_path, True
 
     # MP4 源无需 libx264 全重编码：视频/音频必然兼容 MP4 容器，流复制即可
-    temp = video_path.parent / f"{video_path.stem}.nostsub.{os.getpid()}.tmp.mp4"
     attempts = [
         ("copy", "copy", "流复制", cfg.translation.embed_timeout),
         ("copy", "aac", "音频重编码 (aac)", cfg.translation.embed_timeout),
     ]
     for vcodec, acodec, desc, timeout in attempts:
+        if stop_check and stop_check():
+            return None, False
+        temp = _temporary_output(video_path.parent, ".nostsub.tmp.mp4")
         cmd = _build_mp4_cmd(ffmpeg_bin, video_path, temp, vcodec, acodec)
         cmd_str = " ".join(str(a) for a in cmd)
         post({"type": "log", "message": f"去除内嵌字幕（{desc}）...", "level": "INFO"})
@@ -570,6 +587,9 @@ def _strip_mp4_subs(video_path: Path, ffmpeg_bin: str, post: Callable,
                   "level": "WARNING" if not ok else "INFO"})
             if ok:
                 try:
+                    if stop_check and stop_check():
+                        _cleanup_file(temp)
+                        return None, False
                     os.replace(temp, video_path)
                 except OSError as e:
                     post({"type": "log",
@@ -588,7 +608,7 @@ def _strip_mp4_subs(video_path: Path, ffmpeg_bin: str, post: Callable,
 
 
 def convert_to_mp4(video_path: Path, ffmpeg_bin: str, post: Callable,
-                   register_proc=None, unregister_proc=None) -> Tuple[Optional[Path], bool]:
+                   register_proc=None, unregister_proc=None, stop_check=None) -> Tuple[Optional[Path], bool]:
     """将视频（通常是 MKV）转换为 MP4，仅保留视频/音频流（不带字幕）。
 
     返回 (mp4_path, is_trustworthy)：
@@ -612,7 +632,7 @@ def convert_to_mp4(video_path: Path, ffmpeg_bin: str, post: Callable,
         return None, False
     if video_path.suffix.lower() == ".mp4":
         return _strip_mp4_subs(video_path, ffmpeg_bin, post,
-                               register_proc, unregister_proc)
+                               register_proc, unregister_proc, stop_check)
 
     mp4_path = _next_mp4_path(video_path)
 
@@ -627,6 +647,8 @@ def convert_to_mp4(video_path: Path, ffmpeg_bin: str, post: Callable,
             best_path = None
             trustworthy = False
             for attempt, (vcodec, acodec, desc, timeout) in enumerate(attempts, 1):
+                if stop_check and stop_check():
+                    return None, False
                 candidate = Path(work_dir) / f"attempt_{attempt}.mp4"
                 cmd = _build_mp4_cmd(ffmpeg_bin, video_path, candidate, vcodec, acodec)
                 post({"type": "log", "message": f"转换 {video_path.name} → {mp4_path.name}（{desc}）...",

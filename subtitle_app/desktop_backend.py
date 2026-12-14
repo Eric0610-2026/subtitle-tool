@@ -40,12 +40,62 @@ def find_tool(name):
     return srt.find_tool(f"{name}.exe", ROOT) or srt.find_tool(name, ROOT)
 
 
+class RunResults:
+    """一轮任务跨批次累计每个文件的实际处理时间，不计排队和暂停时间。"""
+
+    def __init__(self, kind):
+        self.kind = kind
+        self.started = time.strftime("%Y-%m-%d %H:%M:%S")
+        self.rows = {}
+        self.current = None
+        self.since = 0
+
+    def add(self, paths):
+        for path in paths:
+            self.rows.setdefault(str(path), {"path": str(path), "outputs": [], "seconds": 0.0,
+                                             "status": "", "reason": ""})
+
+    def begin(self, path):
+        self.current = self.rows[str(path)]
+        self.since = time.monotonic()
+
+    def output(self, path):
+        if self.current is not None:
+            self.current["outputs"].append(str(path))
+
+    def end(self, status="", reason=""):
+        if self.current is not None:
+            self.current["seconds"] += time.monotonic() - self.since
+            self.current.update(status=status, reason=reason)
+            self.current = None
+
+    def summary(self, stopped, error=""):
+        self.end()
+        for row in self.rows.values():
+            if not row["status"]:
+                row.update(status="已停止" if stopped else "失败",
+                           reason="用户停止" if stopped else error or "任务未完成")
+            row["elapsed"] = srt.fmt_duration(row["seconds"])
+        return {"kind": self.kind, "started": self.started, "rows": list(self.rows.values())}
+
+
 class DesktopBackend:
     def __init__(self, send):
         self.send = send
         self.worker = SubtitleWorker()
         self.lock = threading.RLock()
-        self.jobs = []
+        self.queue_path = ROOT / "cache" / "desktop_queue.json"
+        self.results_path = ROOT / "cache" / "last_results.json"
+        saved = srt.load_json(self.queue_path, [])
+        self.jobs = list(dict.fromkeys(Path(path) for path in (saved if isinstance(saved, list) else [])
+                                      if isinstance(path, str) and Path(path).is_absolute()
+                                      and Path(path).suffix.lower() in MEDIA_EXTS))
+        self.saved_jobs = tuple(self.jobs)
+        self.resume = threading.Condition(self.lock)
+        self.hold = False
+        self.paused_at = None
+        self.paused_seconds = 0.0
+        self.results = None
         self.batch_paths = set()
         self.task = None
         self.task_kind = None
@@ -94,6 +144,7 @@ class DesktopBackend:
             themes["light"].pop("header")
         return {
             "settings": self.settings, "jobs": self.queue(), "busy": self.task_kind,
+            "results": srt.load_json(self.results_path),
             "warnings": warnings, "handoffPort": HANDOFF_PORT,
             "media": [ext[1:] for ext in MEDIA_EXTS],
             "videos": [ext[1:] for ext in sorted(srt.VIDEO_EXTS)],
@@ -137,6 +188,12 @@ class DesktopBackend:
                 for path in self.jobs]
 
     def publish_queue(self):
+        if tuple(self.jobs) != self.saved_jobs:
+            try:
+                srt.save_json(self.queue_path, list(map(str, self.jobs)))
+                self.saved_jobs = tuple(self.jobs)
+            except OSError as error:
+                self.log(f"保存待处理队列失败：{error}", "WARNING")
         self.emit({"type": "queue", "jobs": self.queue()})
 
     def add(self, paths, check_done=True, files_only=False):
@@ -262,6 +319,8 @@ class DesktopBackend:
         self.require_idle()
         self.worker.stop_requested = False
         self.task_kind = kind
+        self.paused_seconds = 0.0
+        self.results = None
         self.task = threading.Thread(target=self.run_task, args=(handler, args), daemon=True)
         self.emit({"type": "busy", "kind": kind})
         self.task.start()
@@ -271,6 +330,7 @@ class DesktopBackend:
             handler(*args)
         except Exception as error:
             logger.exception("后台任务失败")
+            self.save_results(str(error))
             self.emit({"type": "error", "message": str(error), "trace": traceback.format_exc()})
         finally:
             with self.lock:
@@ -284,11 +344,50 @@ class DesktopBackend:
 
     def finish_task(self):
         self.stop_thread = None
+        self.set_paused(False)
         self.clear_pause()
         self.batch_paths.clear()
         self.task_kind = None
         self.publish_queue()
         self.emit({"type": "busy", "kind": None})
+
+    def save_results(self, error=""):
+        if self.results is None:
+            return
+        summary = self.results.summary(self.worker.stop_requested, error)
+        self.results = None
+        try:
+            srt.save_json(self.results_path, summary)
+        except OSError as exc:
+            self.log(f"保存处理结果失败：{exc}", "WARNING")
+        self.emit({"type": "results", "summary": summary})
+
+    def set_paused(self, value):
+        with self.resume:
+            if value and (self.task_kind not in {"pipeline", "embed", "extract"}
+                          or self.worker.stop_requested or self.pause):
+                return
+            if self.hold == value:
+                return
+            self.hold = value
+            if not value:
+                if self.paused_at is not None:
+                    duration = time.monotonic() - self.paused_at
+                    self.paused_seconds += duration
+                    if self.results and self.results.current is not None:
+                        self.results.since += duration
+                    self.paused_at = None
+                self.resume.notify_all()
+            self.emit({"type": "hold", "state": "pending" if value else "running"})
+
+    def checkpoint(self):
+        with self.resume:
+            if self.hold and self.paused_at is None:
+                self.paused_at = time.monotonic()
+                self.emit({"type": "hold", "state": "paused"})
+            while self.hold and not self.worker.stop_requested:
+                self.resume.wait()
+            return self.worker.stop_requested
 
     def start_processing(self, translate=True, retry=False):
         jobs = [p for p in self.jobs if p not in self.ignored]
@@ -297,14 +396,17 @@ class DesktopBackend:
         opts = {
             **self.settings, "work_dir": str(ROOT), "skip_completed": retry,
             "translate_enabled": translate, "device": cfg.whisper.device,
-            "compute_type": cfg.whisper.compute_type, "_is_stopped": lambda: self.worker.stop_requested,
+            "compute_type": cfg.whisper.compute_type, "_is_stopped": self.checkpoint,
             "_register_proc": self.register_proc, "_unregister_proc": self.worker._unregister_proc,
         }
         self.require_idle()
         self.log(f"{'准备断点重试' if retry else '准备处理'} {len(jobs)} 个文件")
+        if retry:
+            opts["_completed_paths"] = {Path(path).resolve() for path in self.history()["done"]}
         self.launch("pipeline", self.process, jobs, opts)
 
     def process(self, jobs, opts):
+        self.results = RunResults("pipeline")
         seen = set()
         failures = []
         start = time.time()
@@ -312,6 +414,8 @@ class DesktopBackend:
         while jobs:
             overall = srt.OverallProgress(len(jobs), cfg.progress.transcribe_weight)
             overall.start()
+            batch_start = overall.start_ts
+            prior_pauses = self.paused_seconds
 
             def post(event):
                 kind = event["type"]
@@ -319,13 +423,22 @@ class DesktopBackend:
                 if pending_pause and time.monotonic() >= pending_pause[0] + 3600:
                     with self.lock:
                         self.clear_pause()
-                if kind in {"done", "error"}:
+                if kind == "file_started":
+                    self.results.begin(event["path"])
+                elif kind == "file_waiting":
+                    self.results.end()
+                elif kind == "file_failed":
+                    self.results.end("失败", event["reason"])
+                elif kind in {"done", "error"}:
                     terminal.update(event)
                 elif kind == "file_mode":
                     if not event["needs_transcribe"]:
                         overall.set_file_translation_only(event["idx"])
                 elif kind == "file_completed":
                     path = Path(event["path"])
+                    if event.get("skipped"):
+                        self.results.output(event["output"])
+                    self.results.end("跳过" if event.get("skipped") else "成功")
                     with self.lock:
                         if path in self.batch_paths:
                             self.jobs = [job for job in self.jobs if job != path]
@@ -334,7 +447,10 @@ class DesktopBackend:
                 elif kind == "pause_before_embed":
                     self.request_pause(event)
                 else:
+                    if kind == "output_path":
+                        self.results.output(event["path"])
                     if kind == "progress" and event.get("idx"):
+                        overall.start_ts = batch_start + self.paused_seconds - prior_pauses
                         percent = overall.tick(event["idx"], event.get("percent", 0), event.get("stage", ""))
                         remaining, eta = overall.eta()
                         event = {**event, "overall": percent, "remaining": remaining, "eta": eta}
@@ -342,8 +458,9 @@ class DesktopBackend:
 
             terminal = {}
             with self.lock:
-                if self.worker.stop_requested:
+                if self.checkpoint():
                     break
+                self.results.add(jobs)
                 self.batch_paths = set(jobs)
                 seen.update(self.batch_paths)
                 self.publish_queue()
@@ -354,8 +471,12 @@ class DesktopBackend:
                 self.clear_pause()
                 if self.worker.stop_requested:
                     break
-                if terminal.get("type") == "error" or "失败" in terminal.get("message", ""):
+                if terminal.get("type") == "error" or terminal.get("failed"):
                     failures.append(terminal.get("message", "处理失败"))
+                    for path in jobs:
+                        row = self.results.rows[str(path)]
+                        if not row["status"]:
+                            row.update(status="失败", reason=failures[-1])
                     self.log(failures[-1], "ERROR", terminal.get("trace"))
                 jobs = [p for p in self.jobs if p not in self.ignored and p not in seen]
                 if not jobs:
@@ -364,8 +485,9 @@ class DesktopBackend:
         message = "用户已停止处理" if stopped else "所有批次处理完成"
         if failures:
             message += "，部分任务失败，详见日志"
+        self.save_results()
         self.emit({"type": "done", "message": message, "stopped": stopped,
-                   "failed": bool(failures), "elapsed": srt.fmt_duration(time.time() - start),
+                   "failed": bool(failures), "elapsed": srt.fmt_duration(time.time() - start - self.paused_seconds),
                    "files": len(seen)})
 
     def register_proc(self, process):
@@ -375,7 +497,7 @@ class DesktopBackend:
 
     def request_pause(self, event):
         with self.lock:
-            if self.worker.stop_requested:
+            if self.checkpoint():
                 event["response"].cancel()
                 return
             token = time.monotonic()
@@ -399,6 +521,7 @@ class DesktopBackend:
 
     def stop(self):
         self.worker.stop_requested = True
+        self.set_paused(False)
         if self.pause:
             self.pause[1].cancel()
             self.clear_pause()
@@ -469,40 +592,66 @@ class DesktopBackend:
         self.launch(kind, self.process_media, kind, records, ffmpeg, convert)
 
     def process_media(self, kind, records, ffmpeg, convert):
+        self.results = RunResults(kind)
+        self.results.add(video for video, _ in records)
         success = 0
+        converted = 0
         self.emit({"type": "batch", "total": len(records), "first": True})
         for index, (video, subtitle) in enumerate(records, 1):
-            if self.worker.stop_requested:
+            if self.checkpoint():
                 break
+            self.results.begin(video)
+            reason = ""
             self.log(f"[{index}/{len(records)}] {video.name}")
             args = (ffmpeg, self.emit, self.register_proc, self.worker._unregister_proc)
             if kind == "embed":
-                result, trusted = muxer.embed_subtitles_to_video(video, subtitle, *args)
+                result, trusted = muxer.embed_subtitles_to_video(video, subtitle, *args, stop_check=self.checkpoint)
+                if self.checkpoint():
+                    break
                 if result and result.is_file() and trusted:
                     success += 1
+                    self.results.output(result)
                     self.emit({"type": "output_path", "path": str(result)})
                     self.delete_media_sources(result, video, subtitle)
                 elif not self.worker.stop_requested:
-                    self.log(f"嵌入失败或时长未通过验证，已保留源文件：{video.name}", "WARNING")
+                    reason = "嵌入失败或时长未通过验证，已保留源文件"
+                    self.log(f"{reason}：{video.name}", "WARNING")
             else:
                 result, detail = muxer.extract_embedded_subtitle(video, *args)
                 if result and result.is_file():
                     success += 1
+                    self.results.output(result)
                     self.emit({"type": "output_path", "path": str(result)})
                     self.log(detail)
-                    if convert and not self.worker.stop_requested:
-                        mp4, trusted = muxer.convert_to_mp4(video, *args)
+                    if convert and not self.checkpoint():
+                        mp4, trusted = muxer.convert_to_mp4(video, *args, stop_check=self.checkpoint)
+                        if self.checkpoint():
+                            break
                         if mp4 and mp4.is_file():
+                            self.results.output(mp4)
                             self.emit({"type": "output_path", "path": str(mp4)})
-                            if trusted:
-                                self.delete_media_sources(mp4, video)
-                        if not trusted:
-                            self.log(f"转换失败或时长未通过验证，已保留源文件：{video.name}", "WARNING")
+                        if trusted and mp4 and mp4.is_file():
+                            converted += 1
+                            self.delete_media_sources(mp4, video)
+                        elif not self.worker.stop_requested:
+                            reason = "字幕已提取，转换失败或时长未通过验证，已保留源文件"
+                            self.log(f"{reason}：{video.name}", "WARNING")
                 elif not self.worker.stop_requested:
+                    reason = detail
                     self.log(f"提取失败：{video.name} · {detail}", "WARNING")
+            if self.checkpoint():
+                break
+            self.results.end("失败" if reason else "成功", reason)
             self.emit({"type": "media_progress", "index": index, "total": len(records)})
-        self.emit({"type": "done", "stopped": self.worker.stop_requested, "failed": success != len(records),
-                   "message": f"{'嵌入' if kind == 'embed' else '提取'}完成 {success}/{len(records)} 个"})
+        total = len(records)
+        message = f"{'嵌入' if kind == 'embed' else '提取'}完成 {success}/{total} 个"
+        failed = success != total
+        if kind == "extract" and convert:
+            message += f"，转换成功 {converted}/{total} 个"
+            failed = failed or converted != total
+        self.save_results()
+        self.emit({"type": "done", "stopped": self.worker.stop_requested,
+                   "failed": failed, "message": message})
 
     def delete_media_sources(self, result, *sources):
         with self.lock:
@@ -550,7 +699,7 @@ def main():
     backend = DesktopBackend(send)
     commands = {name: getattr(backend, name) for name in (
         "initial_state", "save_settings", "add", "change_queue", "handoff", "history", "remove_history",
-        "cache", "preview", "analyze", "save_preview", "start_processing", "finish_pause", "stop",
+        "cache", "preview", "analyze", "save_preview", "start_processing", "finish_pause", "set_paused", "stop",
         "model_states", "operate_model", "match", "start_media",
     )}
     try:

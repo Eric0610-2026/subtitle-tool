@@ -3,6 +3,7 @@
 """P0/P1 regressions, with isolated files and mocked model/ffmpeg calls."""
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -31,6 +32,91 @@ class TestDesktopRegressions(unittest.TestCase):
         self.addCleanup(root_patch.stop)
         self.events = []
         self.backend = desktop_backend.DesktopBackend(lambda message: self.events.append(message["event"]))
+
+    def test_queue_restores_order_and_ignores_without_starting(self):
+        paths = [self.root / f"{i}.mp4" for i in range(3)]
+        for path in paths:
+            path.touch()
+        self.backend.add(list(map(str, paths)))
+        self.backend.change_queue("reorder", list(map(str, reversed(paths))))
+        self.backend.change_queue("ignore", [str(paths[0])])
+        self.backend.change_queue("remove", [str(paths[1])])
+        restored = desktop_backend.DesktopBackend(Mock())
+        self.assertEqual(restored.jobs, [paths[2], paths[0]])
+        self.assertEqual(restored.ignored, {paths[0]})
+        self.assertIsNone(restored.task)
+        restored.change_queue("remove", list(map(str, paths)))
+        self.assertEqual(desktop_backend.DesktopBackend(Mock()).jobs, [])
+
+    def test_resume_continues_next_translation_batch_without_replay(self):
+        backend = self.backend
+        audio = self.root / "talk.wav"
+        audio.touch()
+        audio.with_suffix(".en.srt").write_text(
+            "1\n00:00:00,000 --> 00:00:02,000\nFirst sentence.\n\n"
+            "2\n00:00:03,000 --> 00:00:05,000\nSecond sentence.\n", encoding="utf-8")
+        backend.settings.update(language="en", target_lang="zh", translation_batch_size=1, send_all=False)
+        backend.add([str(audio)])
+        paused = threading.Event()
+        backend.send = lambda message: paused.set() if message["event"].get("state") == "paused" else None
+        calls = []
+
+        def translate(texts, *args):
+            calls.extend(texts)
+            if len(calls) == 1:
+                backend.set_paused(True)
+            return [{"id": 1, "zh": "第一句" if len(calls) == 1 else "第二句"}]
+
+        with patch("subtitle_app.pipeline.find_tool", return_value=None), \
+                patch("subtitle_app.translator.ensure_running", return_value=(True, "ok", False)), \
+                patch.object(translation.TranslationClient, "_translate_batch", side_effect=translate):
+            backend.start_processing()
+            try:
+                self.assertTrue(paused.wait(5))
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(backend.jobs, [audio])
+            finally:
+                backend.set_paused(False)
+                backend.task.join(5)
+            self.assertFalse(backend.task.is_alive())
+        self.assertEqual(len(set(calls)), 2)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(backend.jobs, [])
+        self.assertIn("第二句", audio.with_suffix(".srt").read_text(encoding="utf-8"))
+
+    def test_pause_between_extraction_and_conversion_then_resume_or_stop(self):
+        for stop in (False, True):
+            backend = self.backend
+            paused = threading.Event()
+            backend.send = lambda message: paused.set() if message["event"].get("state") == "paused" else None
+            video = self.root / "clip.mkv"
+            video.touch()
+            subtitle = video.with_suffix(".srt")
+            subtitle.touch()
+
+            def extract(*args):
+                backend.set_paused(True)
+                return subtitle, "ok"
+
+            with self.subTest(stop=stop), patch("subtitle_app.muxer.extract_embedded_subtitle", side_effect=extract), \
+                    patch("subtitle_app.muxer.convert_to_mp4", return_value=(None, False)) as convert:
+                backend.launch("extract", backend.process_media, "extract", [(video, None)], "mock", True)
+                try:
+                    self.assertTrue(paused.wait(3))
+                    self.assertTrue(backend.task.is_alive())
+                    convert.assert_not_called()
+                finally:
+                    if stop:
+                        backend.stop()
+                    else:
+                        backend.set_paused(False)
+                    backend.task.join(3)
+                self.assertFalse(backend.task.is_alive())
+                self.assertEqual(convert.call_count, 0 if stop else 1)
+                row = load_json(backend.results_path)["rows"][0]
+                self.assertEqual(row["status"], "已停止" if stop else "失败")
+                self.assertEqual(row["outputs"], [str(subtitle)])
+                self.assertTrue(video.exists())
 
     def test_legacy_light_header_uses_default_color(self):
         config = self.root / "config.json"
@@ -123,10 +209,11 @@ class TestDesktopRegressions(unittest.TestCase):
         for path in paths:
             path.touch()
             path.with_suffix(".en.srt").write_text(srt if path != failed else "", encoding="utf-8")
-        skipped.with_suffix(".mkv").touch()
+        skipped.with_suffix(".mkv").write_bytes(b"x" * 2048)
         backend.settings["pause_before_embed"] = False
         backend.add(list(map(str, paths)))
         backend.change_queue("ignore", [str(ignored)])
+        save_json(backend.history_path, {"done": [str(skipped)], "ignored": [str(ignored)]})
 
         def embed(video, *args, **kwargs):
             if video == embedded:
@@ -136,6 +223,8 @@ class TestDesktopRegressions(unittest.TestCase):
             return None, False
 
         with patch("subtitle_app.pipeline.find_tool", return_value="mock-ffmpeg"), \
+                patch("subtitle_app.muxer._probe_first_sub_stream", return_value={"codec_name": "subrip"}), \
+                patch("subtitle_app.muxer._verify_duration", return_value=(True, "")), \
                 patch("subtitle_app.translator.embed_subtitles_to_video", side_effect=embed):
             backend.start_processing(translate=False, retry=True)
             backend.task.join(timeout=5)
@@ -152,11 +241,18 @@ class TestDesktopRegressions(unittest.TestCase):
             [failed, ignored],
         ])
         self.assertEqual(backend.jobs, [failed, ignored])
+        restored = desktop_backend.DesktopBackend(Mock())
+        self.assertEqual(restored.jobs, [failed, ignored])
+        with patch("subtitle_app.desktop_backend.find_tool", return_value="mock"):
+            rows = restored.initial_state()["results"]["rows"]
+        self.assertEqual([row["status"] for row in rows], ["成功", "失败", "成功", "成功", "跳过"])
+        self.assertEqual(rows[0]["outputs"], [str(completed.with_suffix(".srt"))])
+        self.assertIn("字幕没有有效区块", rows[1]["reason"])
         self.assertTrue(completed.exists())
         self.assertTrue(completed.with_suffix(".srt").is_file())
         self.assertTrue(audio.with_suffix(".srt").is_file())
         self.assertTrue(embedded.with_suffix(".mkv").is_file())
-        self.assertCountEqual(backend.history()["done"], map(str, (completed, audio, embedded)))
+        self.assertCountEqual(backend.history()["done"], map(str, (completed, audio, embedded, skipped)))
 
     def test_completed_history_matches_full_path_only(self):
         first, second = self.root / "目录 A", self.root / "目录 B"
@@ -191,6 +287,35 @@ class TestDesktopRegressions(unittest.TestCase):
         with patch.object(translation, "_shared_cache", {}), patch.object(translation, "_shared_cache_path", None):
             self.assertEqual(dict(self.backend.cache(["a"])), {"b": "two", "c": "three"})
         self.assertEqual(load_json(path), {"b": "two", "c": "three"})
+
+    def test_incomplete_extraction_never_converts_or_deletes_source(self):
+        video = self.root / "movie.mkv"
+        video.touch()
+        for code in (None, 1, 0):
+            def run(cmd, *args, **kwargs):
+                Path(cmd[-1]).write_text("partial" if code == 0 else "1\n00:00:00,000 --> 00:00:01,000\nHi\n")
+                return None if code is None else (Mock(returncode=code), "", "")
+
+            with self.subTest(code=code), patch("subtitle_app.muxer._probe_first_sub_stream", return_value=None), \
+                    patch("subtitle_app.muxer._run_ffmpeg", side_effect=run), \
+                    patch("subtitle_app.muxer.convert_to_mp4") as convert:
+                self.backend.process_media("extract", [(video, None)], "mock", True)
+                convert.assert_not_called()
+                self.assertTrue(video.exists())
+                self.assertFalse(video.with_suffix(".srt").exists())
+                self.assertTrue(self.events[-1]["failed"])
+
+    def test_conversion_failure_is_reported_separately(self):
+        video = self.root / "movie.mkv"
+        subtitle = video.with_suffix(".srt")
+        video.touch()
+        subtitle.touch()
+        with patch("subtitle_app.muxer.extract_embedded_subtitle", return_value=(subtitle, "ok")), \
+                patch("subtitle_app.muxer.convert_to_mp4", return_value=(None, False)):
+            self.backend.process_media("extract", [(video, None)], "mock", True)
+        self.assertTrue(self.events[-1]["failed"])
+        self.assertIn("转换成功 0/1", self.events[-1]["message"])
+        self.assertTrue(video.exists())
 
     def test_manual_embed_preserves_untrusted_sources(self):
         video, subtitle, mkv = (self.root / f"test.{ext}" for ext in ("mp4", "srt", "mkv"))

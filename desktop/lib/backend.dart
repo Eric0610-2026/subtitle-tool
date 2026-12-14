@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:path/path.dart' as p;
 
@@ -9,6 +10,23 @@ typedef Json = Map<String, dynamic>;
 Json object(dynamic value) => value is Map ? Map<String, dynamic>.from(value) : {};
 
 List<dynamic> array(dynamic value) => value is List ? value : const [];
+
+const _largeMessage = 64 * 1024;
+
+// asyncMap keeps the wire order, even when a full SRT is followed by a short event.
+FutureOr<Json> _decodeLine(String line) {
+  Json decode() {
+    try {
+      return object(jsonDecode(line));
+    } on FormatException {
+      return {};
+    }
+  }
+
+  return line.length >= _largeMessage ? Isolate.run(decode) : decode();
+}
+
+Future<String> _encodeLarge(Json request) => Isolate.run(() => jsonEncode(request));
 
 class Backend {
   Backend(this.root);
@@ -19,6 +37,7 @@ class Backend {
   Process? _process;
   ServerSocket? _server;
   int _nextId = 0;
+  Future<void> _writes = Future.value();
   bool _closing = false;
   String _stderr = '';
 
@@ -54,6 +73,7 @@ class Backend {
     final stdout = process.stdout
         .transform(utf8Lines)
         .transform(const LineSplitter())
+        .asyncMap(_decodeLine)
         .listen(_receive);
     final stderr = process.stderr.transform(utf8Lines).listen((value) {
       _stderr += value;
@@ -78,13 +98,7 @@ class Backend {
     return object(await call('initial_state').timeout(const Duration(seconds: 30)));
   }
 
-  void _receive(String line) {
-    Json message;
-    try {
-      message = object(jsonDecode(line));
-    } on FormatException {
-      return;
-    }
+  void _receive(Json message) {
     if (message['event'] is Map) {
       events.add(object(message['event']));
       return;
@@ -102,13 +116,18 @@ class Backend {
     final process = _process;
     if (process == null || _closing) throw StateError('字幕处理后端已退出');
     final id = ++_nextId;
+    final request = {'id': id, 'command': command, 'args': args};
     final reply = _pending[id] = Completer<dynamic>();
-    try {
-      process.stdin.writeln(jsonEncode({'id': id, 'command': command, 'args': args}));
-    } catch (_) {
-      _pending.remove(id);
-      rethrow;
-    }
+    // Keep request order when a large save is still being encoded.
+    _writes = _writes.then((_) async {
+      try {
+        if (process != _process) throw StateError('字幕处理后端已退出');
+        final large = args.any((arg) => arg is String && arg.length >= _largeMessage);
+        process.stdin.writeln(large ? await _encodeLarge(request) : jsonEncode(request));
+      } catch (error, stack) {
+        _pending.remove(id)?.completeError(error, stack);
+      }
+    });
     return reply.future;
   }
 
@@ -149,6 +168,7 @@ class Backend {
     final process = _process;
     if (process == null) return;
     try {
+      await _writes;
       process.stdin.writeln(jsonEncode({'command': 'shutdown'}));
       await process.stdin.close();
       await process.exitCode;

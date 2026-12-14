@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/services.dart';
 import 'package:local_notifier/local_notifier.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
@@ -15,9 +17,10 @@ import 'backend.dart';
 
 part 'dashboard.dart';
 part 'dialogs.dart';
+part 'motion.dart';
+part 'job_queue.dart';
 
 const title = '本地字幕生成工具';
-const easeOut = Cubic(.22, 1, .36, 1);
 
 typedef _Appearance = ({ThemeMode mode, Color? accent});
 
@@ -32,13 +35,11 @@ Color? _parseHexColor(Object? value) {
 String _formatHexColor(Color color) =>
     '#${(color.toARGB32() & 0xffffff).toRadixString(16).padLeft(6, '0').toUpperCase()}';
 
-Duration motion(BuildContext context, int ms) =>
-    MediaQuery.disableAnimationsOf(context) ? Duration.zero : Duration(milliseconds: ms);
-
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await windowManager.ensureInitialized();
   final state = DesktopState();
+  await state.watchWindowsMotion();
   await state.loadWindowState();
   runApp(SubtitleApp(state: state));
   await windowManager.waitUntilReadyToShow(
@@ -54,18 +55,50 @@ Future<void> main() async {
   await state.start();
 }
 
+// State is updated immediately. Only rendering is batched, never task commands or data.
+class _PanelUpdates extends ChangeNotifier {
+  Timer? _timer;
+
+  void schedule(int milliseconds) {
+    _timer ??= Timer(Duration(milliseconds: milliseconds), refresh);
+  }
+
+  void refresh() {
+    cancel();
+    notifyListeners();
+  }
+
+  void cancel() {
+    _timer?.cancel();
+    _timer = null;
+  }
+}
+
 class DesktopState extends ChangeNotifier
     with WindowListener, TrayListener, WidgetsBindingObserver {
+  static const _motionChannel = OptionalMethodChannel('subtitle_tool/windows_motion');
+  final _windowsReduceMotion = ValueNotifier(false);
   final messenger = GlobalKey<ScaffoldMessengerState>();
   final navigator = GlobalKey<NavigatorState>();
   final directory = TextEditingController();
-  final jobs = <Json>[];
-  final selected = <String>{};
+  final themeUpdates = _PanelUpdates();
+  final queue = _JobQueue();
+  final progressUpdates = _PanelUpdates();
+  final previewUpdates = _PanelUpdates();
+  final logUpdates = _PanelUpdates();
   final logs = <Json>[];
   final queueScroll = ScrollController();
   Json initial = {};
   Json settings = {};
   Json models = {};
+  Json results = {};
+  String hold = 'running';
+  bool get canPause => ready && pause == null && const {'pipeline', 'embed', 'extract'}.contains(busy);
+  String get displayStatus => switch (hold) {
+    'pending' => '正在暂停',
+    'paused' => '已暂停',
+    _ => status,
+  };
   Json savedWindow = {};
   Json? pause;
   Backend? backend;
@@ -97,8 +130,6 @@ class DesktopState extends ChangeNotifier
   _Appearance get appearance => _previewAppearance ?? _savedAppearance;
 
   bool get idle => ready && busy == null;
-  bool get canChangeQueue =>
-      ready && jobs.any((job) => selected.contains(job['path']) && job['active'] != true);
   List<String> extensions(String key) => array(initial[key]).cast<String>();
 
   File get stateFile {
@@ -157,7 +188,8 @@ class DesktopState extends ChangeNotifier
       initial = await client.start();
       settings = object(initial['settings']);
       directory.text = settings['default_video_dir'] as String? ?? '';
-      jobs.addAll(array(initial['jobs']).map(object));
+      queue.replace(initial['jobs']);
+      results = object(initial['results']);
       final size = object(initial['window']);
       await windowManager.setMinimumSize(
         Size(
@@ -174,6 +206,7 @@ class DesktopState extends ChangeNotifier
       ready = true;
       status = '就绪';
       log('应用就绪');
+      if (queue.jobs.isNotEmpty) log('已恢复 ${queue.jobs.length} 个队列文件，等待手动开始');
       for (final warning in array(initial['warnings'])) {
         log(warning.toString(), 'WARNING');
       }
@@ -210,6 +243,7 @@ class DesktopState extends ChangeNotifier
       log(overallDetail, 'ERROR');
       await backend?.close();
     }
+    themeUpdates.refresh();
     notifyListeners();
   }
 
@@ -223,8 +257,15 @@ class DesktopState extends ChangeNotifier
       final message = _errorText(error);
       log(message, 'ERROR');
       toast(message);
-      notifyListeners();
     }
+  }
+
+  Future<void> watchWindowsMotion() async {
+    if (!Platform.isWindows) return;
+    _motionChannel.setMethodCallHandler((call) async {
+      if (call.method == 'changed') _windowsReduceMotion.value = call.arguments == true;
+    });
+    _windowsReduceMotion.value = await _motionChannel.invokeMethod<bool>('get') ?? false;
   }
 
   String _errorText(Object error) =>
@@ -232,8 +273,9 @@ class DesktopState extends ChangeNotifier
 
   void toast(String message) {
     final host = messenger.currentState;
-    host?.clearSnackBars();
-    host?.showSnackBar(
+    if (host == null) return;
+    host.clearSnackBars();
+    host.showSnackBar(
       SnackBar(
         content: Text(message),
         duration: const Duration(milliseconds: 4500),
@@ -241,6 +283,9 @@ class DesktopState extends ChangeNotifier
         width: 420,
         showCloseIcon: true,
       ),
+      snackBarAnimationStyle: _Motion.enabled(host.context)
+          ? const AnimationStyle(duration: _Motion.content, reverseDuration: _Motion.feedback)
+          : AnimationStyle.noAnimation,
     );
   }
 
@@ -253,6 +298,11 @@ class DesktopState extends ChangeNotifier
     });
     final limit = (initial['maxLogs'] as int? ?? 500).clamp(1, 10000);
     if (logs.length > limit) logs.removeRange(0, logs.length - limit);
+    if (level == 'ERROR') {
+      logUpdates.refresh();
+    } else {
+      logUpdates.schedule(120);
+    }
   }
 
   Future<void> addPaths(List<String> paths, {bool checkDone = true}) async {
@@ -261,13 +311,17 @@ class DesktopState extends ChangeNotifier
     final message = '新增 ${result['added']} 个，跳过 ${result['skipped']} 个，无效 ${result['invalid']} 个';
     log(message);
     toast(message);
-    notifyListeners();
   }
 
-  void setPreview(PreviewData value, {bool animate = false}) {
+  void setPreview(PreviewData value, {bool animate = false, bool live = false}) {
     previewVersion++;
     preview = value;
     if (animate) previewMotion++;
+    if (live) {
+      previewUpdates.schedule(100);
+    } else {
+      previewUpdates.refresh();
+    }
   }
 
   Future<void> refreshModels() async {
@@ -278,7 +332,6 @@ class DesktopState extends ChangeNotifier
 
   void applyPreview(PreviewData value) {
     setPreview(value, animate: true);
-    notifyListeners();
   }
 
   Future<void> openPreview(String path, {bool media = false}) async {
@@ -293,7 +346,6 @@ class DesktopState extends ChangeNotifier
       ),
       animate: true,
     );
-    notifyListeners();
   }
 
   Future<String?> saveSubtitle(String text, String? path) async {
@@ -312,11 +364,16 @@ class DesktopState extends ChangeNotifier
   void _handle(Json event) {
     switch (event['type']) {
       case 'queue':
-        jobs
-          ..clear()
-          ..addAll(array(event['jobs']).map(object));
-        selected.retainAll(jobs.map((job) => job['path'] as String));
+        queue.replace(event['jobs']);
+        return;
+      case 'results':
+        results = object(event['summary']);
+        logUpdates.refresh();
+        return;
+      case 'hold':
+        hold = event['state'] as String;
       case 'busy':
+        hold = 'running';
         busy = event['kind'] as String?;
         if (busy != null) {
           status =
@@ -337,7 +394,10 @@ class DesktopState extends ChangeNotifier
         if (event['first'] == true) {
           output = null;
           setPreview(PreviewData());
+          logUpdates.refresh();
         }
+        progressUpdates.refresh();
+        return;
       case 'progress':
         final next = _percent(event['percent']);
         showStageMotion = next >= stagePercent;
@@ -350,28 +410,33 @@ class DesktopState extends ChangeNotifier
           overallDetail =
               '第 ${event['idx']} / ${event['total']} 个${remaining == null || remaining == '--:--' ? '' : ' · 剩余 $remaining · 预计 ${event['eta']}'}';
         }
+        progressUpdates.schedule(60);
+        return;
       case 'media_progress':
         overall = _percent(100 * (event['index'] as num) / math.max(1, event['total'] as num));
         overallDetail = '第 ${event['index']} / ${event['total']} 个';
+        progressUpdates.schedule(60);
+        return;
       case 'counter':
         counter =
             '已转写 ${event['generated']}/${event['total']} · 已翻译 ${event['translated']}/${event['total']} · 缓存 ${event['cache']}';
+        progressUpdates.schedule(60);
+        return;
       case 'current':
       case 'language':
         stageDetail = event['message'].toString();
+        progressUpdates.schedule(60);
+        return;
       case 'preview_clear':
         setPreview(PreviewData());
+        return;
       case 'preview_append':
         if (preview.rows.length < 100) {
-          setPreview(
-            PreviewData(
-              text: [
-                preview.text,
-                event['message'].toString(),
-              ].where((s) => s.isNotEmpty).join('\n\n'),
-            ),
-          );
+          preview.append(event['message'].toString());
+          previewVersion++;
+          previewUpdates.schedule(100);
         }
+        return;
       case 'preview':
       case 'translation_preview':
         setPreview(
@@ -381,10 +446,15 @@ class DesktopState extends ChangeNotifier
             file: event['file'] as String? ?? '',
             paired: event['paired_preview'] == true || event['type'] == 'translation_preview',
             fallback: array(event['fallback_rows']),
+            previous: event['type'] == 'translation_preview' ? preview : null,
           ),
+          live: event['type'] == 'translation_preview',
         );
+        return;
       case 'output_path':
         output = event['path'] as String?;
+        logUpdates.refresh();
+        return;
       case 'model_progress':
         modelDetail = event['message'].toString();
       case 'models':
@@ -404,7 +474,8 @@ class DesktopState extends ChangeNotifier
           event['level'] as String? ?? 'INFO',
           event['trace'] as String? ?? '',
         );
-        if (busy == 'model') modelDetail = event['message'].toString();
+        if (busy != 'model') return;
+        modelDetail = event['message'].toString();
       case 'done':
         status = event['stopped'] == true
             ? '已停止'
@@ -430,12 +501,19 @@ class DesktopState extends ChangeNotifier
         if (busy == 'model') modelDetail = overallDetail;
         toast(overallDetail);
       case 'backend_closed':
+        hold = 'running';
         ready = false;
         busy = null;
         pause = null;
         status = '后端已退出';
         log(event['message'].toString(), 'ERROR');
+      default:
+        return;
     }
+    // Lifecycle changes refresh the dashboard immediately, including pending updates.
+    progressUpdates.cancel();
+    previewUpdates.cancel();
+    logUpdates.cancel();
     notifyListeners();
   }
 
@@ -460,7 +538,7 @@ class DesktopState extends ChangeNotifier
     final previous = appearance;
     _previewAppearance = value;
     if (appearance == previous) return;
-    notifyListeners();
+    themeUpdates.refresh();
     if (appearance.mode != previous.mode) unawaited(syncWindowBrightness());
   }
 
@@ -566,51 +644,109 @@ class DesktopState extends ChangeNotifier
     await windowManager.hide();
     await backend?.close();
     await _events?.cancel();
+    progressUpdates.cancel();
+    previewUpdates.cancel();
+    logUpdates.cancel();
     await _instance?.close();
     if (trayReady) await trayManager.destroy();
     await windowManager.destroy();
   }
 }
 
+typedef _PreviewRow = (String, String, String, String);
+
 class PreviewData {
   PreviewData({
-    this.text = '',
+    String text = '',
     this.path,
     this.file = '',
     this.paired = false,
     this.fallback = const [],
-  });
+    PreviewData? previous,
+  }) : _text = text,
+       _liveRows = previous == null
+           ? null
+           : (previous.file == file ? previous._liveRows : null) ?? {};
 
-  final String text;
+  // Only live translations share this bounded cache. Full SRT snapshots stay independent.
+  final Map<int, (String, _PreviewRow)>? _liveRows;
+
+  String _text;
+  List<String>? _chunks;
+  String get text {
+    if (_chunks != null) {
+      _text = _chunks!.join('\n\n');
+      _chunks = null;
+    }
+    return _text;
+  }
+
   final String? path;
   final String file;
   final bool paired;
   final List<dynamic> fallback;
-  late final rows = _parseRows();
+  List<_PreviewRow>? _rows;
+  List<_PreviewRow> get rows => _rows ??= _parseRows();
+
+  void append(String block) {
+    if (rows.length >= 100 || block.isEmpty) return;
+    (_chunks ??= [if (_text.isNotEmpty) _text]).add(block);
+    rows.addAll(PreviewData(text: block).rows);
+  }
 
   static final _timing = RegExp(
-    r'^(\d+)\s*\n(\d{1,2}:\d{2}:\d{2}[,.]\d{3})[ \t]*-->[ \t]*(\d{1,2}:\d{2}:\d{2}[,.]\d{3})[^\n]*\n?',
+    r'^(\d+)\s*[\r\n](\d{1,2}:\d{2}:\d{2}[,.]\d{3})[ \t]*-->[ \t]*(\d{1,2}:\d{2}:\d{2}[,.]\d{3})[^\r\n]*\r?\n?',
     multiLine: true,
   );
 
-  List<(String, String, String, String)> _parseRows() {
-    final source = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n').trim();
-    if (source.isEmpty) return const [];
+  List<_PreviewRow> _parseRows() {
+    // A translation event is a snapshot of the first 100 cues. Intermediate
+    // snapshots can be superseded before this lazy getter is ever read.
+    final cache = _liveRows;
+    if (cache != null && text.isNotEmpty) {
+      final blocks = text.split('\n\n');
+      if (blocks.length <= 100) {
+        final result = <_PreviewRow>[];
+        for (var i = 0; i < blocks.length; i++) {
+          final block = blocks[i];
+          final cached = cache[i];
+          if (cached != null && cached.$1 == block) {
+            result.add(cached.$2);
+            continue;
+          }
+          final match = _timing.matchAsPrefix(block);
+          if (match == null) return _parseSrt();
+          final row = _row(match, block.substring(match.end));
+          cache[i] = (block, row);
+          result.add(row);
+        }
+        return result;
+      }
+    }
+    return _parseSrt();
+  }
+
+  List<_PreviewRow> _parseSrt() {
+    final source = text.trimLeft();
+    if (source.isEmpty) return [];
     final marks = _timing.allMatches(source).take(101).toList();
-    if (marks.isEmpty) return [('1', '', source, '')];
+    if (marks.isEmpty) return [('1', '', source.trimRight(), '')];
     return List.generate(math.min(marks.length, 100), (index) {
       final mark = marks[index];
-      final body = source
-          .substring(mark.end, index + 1 < marks.length ? marks[index + 1].start : source.length)
-          .trim();
-      final split = paired ? body.indexOf('\n') : -1;
-      return (
-        mark[1]!,
-        '${mark[2]}\n${mark[3]}',
-        split < 0 ? body : body.substring(0, split),
-        split < 0 ? '' : body.substring(split + 1),
-      );
+      final end = index + 1 < marks.length ? marks[index + 1].start : source.length;
+      return _row(mark, source.substring(mark.end, end));
     });
+  }
+
+  _PreviewRow _row(Match mark, String raw) {
+    final body = raw.replaceAll('\r\n', '\n').replaceAll('\r', '\n').trim();
+    final split = paired ? body.indexOf('\n') : -1;
+    return (
+      mark[1]!,
+      '${mark[2]}\n${mark[3]}',
+      split < 0 ? body : body.substring(0, split),
+      split < 0 ? '' : body.substring(split + 1),
+    );
   }
 }
 
@@ -662,21 +798,32 @@ class SubtitleApp extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: state,
-    builder: (context, _) => MaterialApp(
-      title: title,
-      debugShowCheckedModeBanner: false,
-      navigatorKey: state.navigator,
-      scaffoldMessengerKey: state.messenger,
-      theme: _theme(Brightness.light, 'light'),
-      darkTheme: _theme(Brightness.dark, 'dark'),
-      themeMode: state.appearance.mode,
-      themeAnimationDuration:
-          WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.disableAnimations
-          ? Duration.zero
-          : const Duration(milliseconds: 180),
-      home: Dashboard(state: state),
-    ),
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: state._windowsReduceMotion,
+    builder: (context, reduceMotion, _) {
+      final media = MediaQuery.of(context);
+      final reduced = reduceMotion || media.disableAnimations;
+      return MediaQuery(
+        data: media.copyWith(disableAnimations: reduced),
+        child: ListenableBuilder(
+          listenable: state.themeUpdates,
+          builder: (context, _) => MaterialApp(
+            title: title,
+            debugShowCheckedModeBanner: false,
+            navigatorKey: state.navigator,
+            scaffoldMessengerKey: state.messenger,
+            theme: _theme(Brightness.light, 'light'),
+            darkTheme: _theme(Brightness.dark, 'dark'),
+            themeMode: state.appearance.mode,
+            themeAnimationDuration: reduced ? Duration.zero : _Motion.surface,
+            themeAnimationCurve: _Motion.standard,
+            home: ListenableBuilder(
+              listenable: state,
+              builder: (_, _) => Dashboard(state: state),
+            ),
+          ),
+        ),
+      );
+    },
   );
 }
