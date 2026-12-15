@@ -59,7 +59,7 @@ def _listening_pids(host: str, port: int) -> set:
 
 
 class _ServiceProcess:
-    def __init__(self, pid: int):
+    def __init__(self, pid: int, *, read_only=False):
         self.pid = pid
         self.api = ctypes.WinDLL("kernel32", use_last_error=True)
         signatures = {
@@ -74,7 +74,10 @@ class _ServiceProcess:
         for name, (arguments, result) in signatures.items():
             getattr(self.api, name).argtypes = arguments
             getattr(self.api, name).restype = result
-        self.handle = self.api.OpenProcess(0x1000 | 0x0001 | 0x100000, False, pid)
+        access = 0x1000  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not read_only:
+            access |= 0x0001 | 0x100000  # 仅卸下时需要终止和等待权限
+        self.handle = self.api.OpenProcess(access, False, pid)
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())
 
@@ -156,6 +159,40 @@ def _is_hy_model(arguments: list, models_dir: Path) -> bool:
     if not path.is_absolute() or path.suffix.lower() != ".gguf":
         return False
     return path.resolve().is_relative_to(models_dir.resolve())
+
+
+_verified_identity = None
+
+
+def trusted_listener(host: str, port: int, server: Path, models_dir: Path, owned) -> bool:
+    """每次核对端口归属，外部进程仅在 PID 和创建时间均不变时复用核验结果。"""
+    global _verified_identity
+    if os.name != "nt":
+        return False
+    process = None
+    try:
+        pids = _listening_pids(host, port)
+        if len(pids) != 1:
+            return False
+        pid = next(iter(pids))
+        if owned is not None and owned.pid == pid and owned.poll() is None:
+            return True
+        process = _ServiceProcess(pid, read_only=True)
+        identity = (pid, process.creation_ticks(), server.resolve(), models_dir.resolve())
+        if identity != _verified_identity:
+            if process.image_path().resolve() != server.resolve():
+                return False
+            metadata = _process_metadata(pid)
+            if (identity[1] // 10 != int(metadata["created"]) // 10 or not metadata.get("command")
+                    or not _is_hy_model(_command_args(metadata["command"]), models_dir)):
+                return False
+            _verified_identity = identity
+        return _listening_pids(host, port) == {pid}
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return False
+    finally:
+        if process is not None:
+            process.close()
 
 
 def stop_external_service(host: str, port: int, server: Path, models_dir: Path) -> tuple:

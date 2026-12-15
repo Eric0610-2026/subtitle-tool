@@ -737,9 +737,10 @@ class _EditorDialogState extends State<EditorDialog> {
   }
 
   Future<void> _apply(bool save) => state.run(() async {
+    final version = state.previewVersion;
     final text = _all();
     final path = save ? await state.saveSubtitle(text, widget.source.path) : widget.source.path;
-    if (save && path == null) return;
+    if (!mounted || (save && path == null) || version != state.previewVersion) return;
     state.applyPreview(
       PreviewData(text: text, path: path, paired: widget.source.paired, fallback: _fallback),
     );

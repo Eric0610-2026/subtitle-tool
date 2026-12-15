@@ -14,7 +14,7 @@ from . import local_service, muxer, srt_utils as srt, translation
 from .config import cfg
 from .handoff import HANDOFF_PORT, decode_handoff_request
 from .pipeline import SubtitleWorker
-from .translator import _progress_file_lock
+from .translator import _progress_file_lock, load_history
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "subtitle_app" / "config.json"
@@ -98,6 +98,7 @@ class DesktopBackend:
         self.results = None
         self.batch_paths = set()
         self.task = None
+        self.settled = False
         self.task_kind = None
         self.closing = False
         self.stop_thread = None
@@ -242,7 +243,7 @@ class DesktopBackend:
             selected.difference_update(self.batch_paths)
             ignored = self.ignored ^ selected
             with _progress_file_lock:
-                history = self.history()
+                history = load_history(self.history_path)
                 srt.save_json(self.history_path, {**history, "ignored": sorted(map(str, ignored))})
             self.ignored = ignored
         elif action == "reorder":
@@ -252,21 +253,22 @@ class DesktopBackend:
         self.publish_queue()
 
     def history(self):
-        data = srt.load_json(self.history_path)
-        return {"done": [item.get("path", "") if isinstance(item, dict) else item
-                         for item in data.get("done", [])],
-                "ignored": data.get("ignored", [])}
+        data = load_history(self.history_path)
+        return {key: data[key] for key in ("done", "ignored")}
 
     def remove_history(self, group, paths):
         self.require_idle()
         if group not in {"done", "ignored"}:
             raise ValueError("记录类型无效")
-        data = self.history()
+        data = load_history(self.history_path)
+        if group == "done":
+            for path in paths:
+                data["outputs"].pop(path, None)
         data[group] = [item for item in data[group] if item not in paths]
         srt.save_json(self.history_path, data)
         self.ignored = {Path(path).resolve() for path in data["ignored"]}
         self.publish_queue()
-        return data
+        return {key: data[key] for key in ("done", "ignored")}
 
     def cache(self, paths=None, clear=False):
         cache = ROOT / CACHE
@@ -308,7 +310,7 @@ class DesktopBackend:
         file = Path(path)
         if file.suffix.lower() != ".srt":
             raise ValueError("请选择 SRT 字幕")
-        file.write_text(text, encoding="utf-8")
+        srt.save_subtitle(file, text)
         self.log(f"已保存字幕：{file.name}")
 
     def require_idle(self):
@@ -318,6 +320,7 @@ class DesktopBackend:
     def launch(self, kind, handler, *args):
         self.require_idle()
         self.worker.stop_requested = False
+        self.settled = False
         self.task_kind = kind
         self.paused_seconds = 0.0
         self.results = None
@@ -352,19 +355,23 @@ class DesktopBackend:
         self.emit({"type": "busy", "kind": None})
 
     def save_results(self, error=""):
+        with self.lock:
+            self.settled = True
+            stopped = self.worker.stop_requested
         if self.results is None:
-            return
-        summary = self.results.summary(self.worker.stop_requested, error)
+            return stopped
+        summary = self.results.summary(stopped, error)
         self.results = None
         try:
             srt.save_json(self.results_path, summary)
         except OSError as exc:
             self.log(f"保存处理结果失败：{exc}", "WARNING")
         self.emit({"type": "results", "summary": summary})
+        return stopped
 
     def set_paused(self, value):
         with self.resume:
-            if value and (self.task_kind not in {"pipeline", "embed", "extract"}
+            if value and (self.settled or self.task_kind not in {"pipeline", "embed", "extract"}
                           or self.worker.stop_requested or self.pause):
                 return
             if self.hold == value:
@@ -402,21 +409,17 @@ class DesktopBackend:
         self.require_idle()
         self.log(f"{'准备断点重试' if retry else '准备处理'} {len(jobs)} 个文件")
         if retry:
-            opts["_completed_paths"] = {Path(path).resolve() for path in self.history()["done"]}
-        self.launch("pipeline", self.process, jobs, opts)
+            history = load_history(self.history_path)
+            opts["_completed_paths"] = {Path(path).resolve() for path in history["done"]}
+            opts["_completed_outputs"] = history["outputs"]
+        self.launch("pipeline", self.process, opts)
 
-    def process(self, jobs, opts):
+    def process(self, opts):
         self.results = RunResults("pipeline")
         seen = set()
         failures = []
         start = time.time()
-        terminal = {}
-        while jobs:
-            overall = srt.OverallProgress(len(jobs), cfg.progress.transcribe_weight)
-            overall.start()
-            batch_start = overall.start_ts
-            prior_pauses = self.paused_seconds
-
+        while True:
             def post(event):
                 kind = event["type"]
                 pending_pause = self.pause
@@ -436,14 +439,15 @@ class DesktopBackend:
                         overall.set_file_translation_only(event["idx"])
                 elif kind == "file_completed":
                     path = Path(event["path"])
-                    if event.get("skipped"):
-                        self.results.output(event["output"])
-                    self.results.end("跳过" if event.get("skipped") else "成功")
                     with self.lock:
-                        if path in self.batch_paths:
-                            self.jobs = [job for job in self.jobs if job != path]
-                            self.batch_paths.remove(path)
-                            self.publish_queue()
+                        if path not in self.batch_paths:
+                            return
+                        if event.get("skipped"):
+                            self.results.output(event["output"])
+                        self.results.end("跳过" if event.get("skipped") else "成功")
+                        self.jobs = [job for job in self.jobs if job != path]
+                        self.batch_paths.remove(path)
+                        self.publish_queue()
                 elif kind == "pause_before_embed":
                     self.request_pause(event)
                 else:
@@ -458,8 +462,16 @@ class DesktopBackend:
 
             terminal = {}
             with self.lock:
-                if self.checkpoint():
+                if not any(p not in self.ignored and p not in seen for p in self.jobs) or self.checkpoint():
                     break
+                # 暂停等待会释放锁，恢复后再选取任务并立即标记本批。
+                jobs = [p for p in self.jobs if p not in self.ignored and p not in seen]
+                if not jobs:
+                    break
+                overall = srt.OverallProgress(len(jobs), cfg.progress.transcribe_weight)
+                overall.start()
+                batch_start = overall.start_ts
+                prior_pauses = self.paused_seconds
                 self.results.add(jobs)
                 self.batch_paths = set(jobs)
                 seen.update(self.batch_paths)
@@ -478,14 +490,10 @@ class DesktopBackend:
                         if not row["status"]:
                             row.update(status="失败", reason=failures[-1])
                     self.log(failures[-1], "ERROR", terminal.get("trace"))
-                jobs = [p for p in self.jobs if p not in self.ignored and p not in seen]
-                if not jobs:
-                    break
-        stopped = self.worker.stop_requested
+        stopped = self.save_results()
         message = "用户已停止处理" if stopped else "所有批次处理完成"
         if failures:
             message += "，部分任务失败，详见日志"
-        self.save_results()
         self.emit({"type": "done", "message": message, "stopped": stopped,
                    "failed": bool(failures), "elapsed": srt.fmt_duration(time.time() - start - self.paused_seconds),
                    "files": len(seen)})
@@ -520,7 +528,10 @@ class DesktopBackend:
         self.clear_pause()
 
     def stop(self):
-        self.worker.stop_requested = True
+        with self.lock:
+            if self.settled:
+                return
+            self.worker.stop_requested = True
         self.set_paused(False)
         if self.pause:
             self.pause[1].cancel()
@@ -649,8 +660,8 @@ class DesktopBackend:
         if kind == "extract" and convert:
             message += f"，转换成功 {converted}/{total} 个"
             failed = failed or converted != total
-        self.save_results()
-        self.emit({"type": "done", "stopped": self.worker.stop_requested,
+        stopped = self.save_results()
+        self.emit({"type": "done", "stopped": stopped,
                    "failed": failed, "message": message})
 
     def delete_media_sources(self, result, *sources):

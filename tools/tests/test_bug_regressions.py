@@ -33,6 +33,118 @@ class TestDesktopRegressions(unittest.TestCase):
         self.events = []
         self.backend = desktop_backend.DesktopBackend(lambda message: self.events.append(message["event"]))
 
+    def test_paused_queue_removal_prevents_dispatch(self):
+        backend = self.backend
+        audio = self.root / "pending.wav"
+        audio.touch()
+        backend.add([str(audio)])
+        paused = threading.Event()
+        backend.send = lambda msg: paused.set() if msg["event"].get("state") == "paused" else None
+        with patch.object(backend.worker, "start") as start:
+            with backend.lock:
+                backend.start_processing()
+                backend.set_paused(True)
+            try:
+                self.assertTrue(paused.wait(5))
+                with backend.lock:
+                    backend.change_queue("remove", [str(audio)])
+            finally:
+                backend.set_paused(False)
+                backend.task.join(5)
+            self.assertFalse(backend.task.is_alive())
+            start.assert_not_called()
+            self.assertEqual(backend.jobs, [])
+
+    def test_preview_replace_failure_keeps_original(self):
+        path = self.root / "edited.srt"
+        path.write_bytes(b"original")
+        with patch.object(Path, "replace", side_effect=PermissionError), self.assertRaises(PermissionError):
+            self.backend.save_preview(str(path), "new")
+        self.assertEqual(path.read_bytes(), b"original")
+        self.assertEqual(list(self.root.glob("*.tmp")), [])
+
+    def test_audio_never_embeds_and_translation_retry_checks_mode(self):
+        audio = self.root / "lesson.mp3"
+        video = audio.with_suffix(".mp4")
+        audio.touch()
+        video.write_bytes(b"original")
+        source = audio.with_suffix(".srt")
+        source.write_text("1\n00:00:00,000 --> 00:00:01,000\nHello\n", encoding="utf-8")
+        backend = self.backend
+        backend.settings.update(language="en", target_lang="zh", pause_before_embed=False)
+        save_json(backend.history_path, {"done": None, "ignored": [None], "outputs": []})
+        with patch("subtitle_app.pipeline.find_tool", return_value="ffmpeg"), \
+                patch("subtitle_app.translator.embed_subtitles_to_video") as embed, \
+                patch("subtitle_app.translator.ensure_running", return_value=(True, "", False)), \
+                patch.object(translation.TranslationClient, "_translate_batch",
+                             return_value=[{"id": 1, "zh": "你好"}]) as translate:
+            for enabled in (False, True, True):
+                backend.add([str(audio)], check_done=False)
+                backend.start_processing(translate=enabled, retry=True)
+                backend.task.join(5)
+                self.assertFalse(backend.task.is_alive())
+                self.assertEqual(backend.jobs, [])
+                self.assertEqual(translate.call_count, int(enabled))
+            embed.assert_not_called()
+        self.assertEqual(video.read_bytes(), b"original")
+        self.assertIn("你好", source.read_text(encoding="utf-8"))
+        self.assertEqual([e for e in self.events if e["type"] == "results"][-1]
+                         ["summary"]["rows"][0]["status"], "跳过")
+
+    def test_backup_failure_preserves_sources_and_completion(self):
+        video = self.root / "lesson.mp4"
+        video.touch()
+        source = video.with_suffix(".srt")
+        source.write_bytes(b"1\n00:00:00,000 --> 00:00:01,000\nHello\n")
+        original = source.read_bytes()
+        output = video.with_suffix(".mkv")
+        output.touch()
+        opts = dict(work_dir=self.root, translate_enabled=False, language="en", _ffmpeg="mock")
+        with patch("subtitle_app.translator._BACKUP_DIR", self.root / "backup"), \
+                patch("subtitle_app.translator._copy_unique_backup", side_effect=OSError("full")), \
+                patch("subtitle_app.translator.embed_subtitles_to_video", return_value=(output, True)), \
+                patch("subtitle_app.translator._record_progress", side_effect=OSError("full")):
+            translate_only(source, self.root, video, 1, 1, opts, self.events.append)
+        self.assertTrue(video.exists())
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(self.events[-1]["type"], "file_completed")
+        self.assertTrue(any("保存完成记录失败" in e.get("message", "") for e in self.events))
+
+    def test_backup_failure_saves_separate_subtitle(self):
+        audio = self.root / "lesson.wav"
+        audio.touch()
+        source = audio.with_suffix(".srt")
+        source.write_bytes(b"1\n00:00:00,000 --> 00:00:01,000\nHello\n")
+        original = source.read_bytes()
+        opts = dict(work_dir=self.root, translate_enabled=False, language="en")
+        with patch("subtitle_app.translator._copy_unique_backup", side_effect=PermissionError):
+            translate_only(source, self.root, audio, 1, 1, opts, self.events.append)
+        output = Path(next(e["path"] for e in self.events if e["type"] == "output_path"))
+        self.assertNotEqual(output, source)
+        self.assertEqual(source.read_bytes(), original)
+        self.assertIn("Hello", output.read_text(encoding="utf-8"))
+
+    def test_late_stop_does_not_change_saved_outcome(self):
+        backend = self.backend
+        video = self.root / "done.mp4"
+        video.touch()
+        backend.add([str(video)])
+
+        def on_event(message):
+            event = message["event"]
+            self.events.append(event)
+            if event["type"] == "results":
+                backend.stop()
+
+        backend.send = on_event
+        with patch.object(backend.worker, "start") as start, patch.object(backend.worker, "thread", Mock()):
+            start.side_effect = lambda jobs, opts: opts["post"]({"type": "done"})
+            backend.start_processing()
+            backend.task.join(5)
+        self.assertFalse(backend.task.is_alive())
+        self.assertFalse(backend.worker.stop_requested)
+        self.assertFalse(next(e["stopped"] for e in self.events if e["type"] == "done"))
+
     def test_queue_restores_order_and_ignores_without_starting(self):
         paths = [self.root / f"{i}.mp4" for i in range(3)]
         for path in paths:

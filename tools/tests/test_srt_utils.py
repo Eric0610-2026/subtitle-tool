@@ -306,6 +306,14 @@ class TestFindSubtitle(unittest.TestCase):
             (dot_dir / "Mr.Robot.S01E01.720p.mp4").write_text("x")
             self.assertEqual(match_video_for_subtitle(sub, dot_dir),
                              dot_dir / "Mr.Robot.S01E01.720p.mp4")
+            (dot_dir / "Mr.Robot.S01E01.720p.mkv").touch()
+            self.assertIsNone(match_video_for_subtitle(sub, dot_dir))
+            short = dot_dir / "Episode.mp4"
+            extended = dot_dir / "Episode.Extended.mkv"
+            short.touch()
+            extended.touch()
+            self.assertEqual(match_video_for_subtitle(dot_dir / "Episode.Extended.zh.srt", dot_dir), extended)
+            self.assertIsNone(match_video_for_subtitle(dot_dir / "Episode.mp3", dot_dir))
             # 精确同名优先于前缀匹配
             exact_dir = d / "exact"; exact_dir.mkdir()
             sub2 = exact_dir / "movie.zh.srt"

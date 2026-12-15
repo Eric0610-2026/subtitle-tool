@@ -12,6 +12,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+import uuid
 import concurrent.futures
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -22,7 +23,7 @@ from threading import Lock
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from .config import cfg
-from .local_service import local_model_name, translation_endpoint
+from .local_service import local_model_name, translation_endpoint, trusted_service
 from .srt_utils import (
     PREVIEW_BLOCK_LIMIT, SubtitleBlock, split_sentences, sentence_cache_key,
     load_json, save_json, is_cjk,
@@ -324,6 +325,11 @@ def _extract_error(resp: dict) -> str:
 # ── TranslationClient ──
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class TranslationClient:
     """翻译客户端：句子级缓存 + 批量翻译 + 断点续翻
 
@@ -400,7 +406,14 @@ class TranslationClient:
         # 构建原文映射（用于断点恢复时的内容校验）
         sent_originals: Dict[str, str] = {str(gsid): sent for gsid, _, sent in flat}
         if state_path and state_path.exists():
-            state = load_json(state_path, {})
+            state = load_json(state_path, False)
+            if (not isinstance(state, dict) or not isinstance(state.get("done", {}), dict)
+                    or not isinstance(state.get("originals", {}), dict)):
+                saved = state_path.with_suffix(f".{uuid.uuid4().hex}.invalid")
+                state_path.rename(saved)
+                self.post_ui({"type": "log", "level": "WARNING",
+                              "message": f"断点格式异常，已保留为 {saved.name}，重新翻译"})
+                state = {}
             done = state.get("done", {}) if (
                 state.get("target_lang") == self.target_lang
                 and state.get("name_glossary", "") == self._glossary_fingerprint
@@ -417,6 +430,10 @@ class TranslationClient:
                     and saved_originals.get(gsid_str) == sent_originals.get(gsid_str)
                 ):
                     sent_trans[gsid] = zh_done.strip()
+
+            if sent_trans:
+                self.post_ui({"type": "log", "level": "INFO",
+                              "message": f"断点续翻：已恢复 {len(sent_trans)}/{len(flat)} 句"})
 
         to_translate: List[Tuple[int, str]] = []
         for gsid, bidx, sent in flat:
@@ -668,12 +685,12 @@ class TranslationClient:
                             sent_trans[gsid] = zh
                         got_translation = True
                     else:
-                        logger.warning("单条补翻仍无有效译文: %r", orig[:80])
+                        logger.warning("单条补翻仍无有效译文，句子编号 %d", gsids[0])
                 except TranslationStopped:
                     self._abort_translation(batch_futures, state_path, sent_originals, sent_trans)
                     raise
                 except Exception as e:
-                    logger.warning("单条补翻失败 %r: %s", orig[:80], e)
+                    logger.warning("单条补翻失败，句子编号 %d，%s", gsids[0], type(e).__name__)
                 if got_translation:
                     publish_preview()
                 # 熔断统计：异常/无译文/译文=原文（拒译）都算无进展，
@@ -786,14 +803,14 @@ class TranslationClient:
         except Exception as e:
             # 修正缩进：正确处理递归拆分，增加深度限制
             if len(texts) > 1 and depth < MAX_RECURSION_DEPTH:
-                logger.warning("批量翻译失败（深度 %d），拆分为小批次重试: %s", depth, e)
+                logger.warning("批量翻译失败（深度 %d），拆分为小批次重试: %s", depth, type(e).__name__)
                 return self._translate_split(texts, depth)
             elif depth >= MAX_RECURSION_DEPTH:
                 logger.error("翻译递归深度超过限制 %d，返回原文", MAX_RECURSION_DEPTH)
                 return [{"id": i + 1, "zh": t} for i, t in enumerate(texts)]
             else:
                 # 单句失败，尝试纯文本模式
-                logger.warning("单句翻译失败，尝试纯文本模式: %s", e)
+                logger.warning("单句翻译失败，尝试纯文本模式: %s", type(e).__name__)
                 return self._call_api_single_plain(texts[0])
 
         # 响应解析（独立 try，确保解析失败也触发递归拆分）
@@ -810,16 +827,16 @@ class TranslationClient:
             return translations
         except Exception as e:
             if context:
-                logger.warning("带上文的翻译响应无效，移除上文后重试本批: %s", e)
+                logger.warning("带上文的翻译响应无效，移除上文后重试本批: %s", type(e).__name__)
                 return self._translate_batch(texts, depth=depth)
             if len(texts) > 1 and depth < MAX_RECURSION_DEPTH:
-                logger.warning("翻译响应解析失败（深度 %d），拆分为小批次重试: %s", depth, e)
+                logger.warning("翻译响应解析失败（深度 %d），拆分为小批次重试: %s", depth, type(e).__name__)
                 return self._translate_split(texts, depth)
             elif depth >= MAX_RECURSION_DEPTH:
                 logger.error("翻译响应解析失败，超过递归深度限制 %d，返回原文", MAX_RECURSION_DEPTH)
                 return [{"id": i + 1, "zh": t} for i, t in enumerate(texts)]
             else:
-                logger.warning("单句翻译响应解析失败，尝试纯文本模式: %s", e)
+                logger.warning("单句翻译响应解析失败，尝试纯文本模式: %s", type(e).__name__)
                 return self._call_api_single_plain(texts[0])
 
     def _translate_split(self, texts: List[str], depth: int) -> List[Dict]:
@@ -844,26 +861,29 @@ class TranslationClient:
     def _call_api(self, payload: dict, headers: dict) -> dict:
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(self.endpoint, data=data, headers=headers, method="POST")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
         last_err: Optional[Exception] = None
         for attempt in range(1, API_RETRY_COUNT + 1):
             if self._stop_check is not None and self._stop_check():
                 raise TranslationStopped()
+            if self.endpoint != translation_endpoint() or not trusted_service():
+                raise ApiUnavailableError("无法核实本机 Hy-MT2 服务身份，已停止发送字幕")
             try:
-                with urllib.request.urlopen(req, timeout=API_TIMEOUT) as resp:
+                with opener.open(req, timeout=API_TIMEOUT) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
-                body = e.read().decode("utf-8", errors="replace")
-                last_err = RuntimeError(f"HTTP {e.code}: {body[:200]}")
+                e.close()
+                last_err = RuntimeError(f"HTTP {e.code}")
                 logger.warning("本地服务 HTTP 错误 (尝试 %d/%d): %s", attempt, API_RETRY_COUNT, e.code)
             except urllib.error.URLError as e:
-                last_err = ApiUnavailableError(f"本地服务连接失败: {e.reason}")
-                logger.warning("本地服务连接失败 (尝试 %d/%d): %s", attempt, API_RETRY_COUNT, e.reason)
+                last_err = ApiUnavailableError(f"本地服务连接失败: {type(e.reason).__name__}")
+                logger.warning("本地服务连接失败 (尝试 %d/%d): %s", attempt, API_RETRY_COUNT, type(e.reason).__name__)
             except TimeoutError:
                 last_err = ApiUnavailableError("本地服务请求超时")
                 logger.warning("本地服务超时 (尝试 %d/%d)", attempt, API_RETRY_COUNT)
             except Exception as e:
-                last_err = ApiUnavailableError(f"本地服务请求失败: {e}")
-                logger.warning("API 请求异常 (尝试 %d/%d): %s", attempt, API_RETRY_COUNT, e)
+                last_err = ApiUnavailableError(f"本地服务请求失败: {type(e).__name__}")
+                logger.warning("API 请求异常 (尝试 %d/%d): %s", attempt, API_RETRY_COUNT, type(e).__name__)
             if attempt < API_RETRY_COUNT:
                 delay = API_RETRY_BASE * (2 ** (attempt - 1))
                 logger.info("等待 %.1f 秒后重试...", delay)
@@ -890,7 +910,7 @@ class TranslationClient:
             # 先检测 API 错误
             error_msg = _extract_error(resp_data)
             if error_msg:
-                logger.warning("纯文本翻译 API 返回错误: %s", error_msg)
+                logger.warning("纯文本翻译 API 返回错误")
             else:
                 choices = resp_data.get("choices")
                 if choices and isinstance(choices, list) and len(choices) > 0:
@@ -901,7 +921,7 @@ class TranslationClient:
         except TranslationStopped:
             raise
         except Exception as e:
-            logger.warning("纯文本单句翻译也失败: %s，返回原文", e)
+            logger.warning("纯文本单句翻译也失败: %s，返回原文", type(e).__name__)
         return [{"id": 1, "zh": text}]
 
     def _parse_translation_response(self, resp_data: dict) -> List[Dict]:
@@ -910,8 +930,7 @@ class TranslationClient:
         # 先检测 API 错误响应
         error_msg = _extract_error(resp_data)
         if error_msg:
-            logger.error("API 返回错误: %s", error_msg)
-            raise RuntimeError(f"翻译 API 返回错误: {error_msg}")
+            raise RuntimeError("翻译 API 返回错误")
 
         try:
             choices = resp_data.get("choices")
@@ -927,7 +946,7 @@ class TranslationClient:
                     else:
                         items = parsed.get("items") or parsed.get("translations") or parsed.get("result") or parsed
         except Exception as e:
-            logger.warning("解析翻译响应内容失败: %s", e)
+            logger.warning("解析翻译响应内容失败: %s", type(e).__name__)
         if items is None:
             items = resp_data.get("items") or resp_data.get("translations") or resp_data.get("result") or resp_data.get("data")
         if isinstance(items, list):
@@ -941,8 +960,7 @@ class TranslationClient:
                     result.append({"id": id_val, "zh": zh_val})
                 return result
         if items is None:
-            logger.error("无法解析翻译响应: %s",
-                         json.dumps(resp_data, ensure_ascii=False, indent=2)[:1000])
+            logger.error("无法解析翻译响应，响应字段数 %d", len(resp_data))
             raise RuntimeError("本地模型返回的译文格式无效或输出被截断")
         return items if isinstance(items, list) else []
 

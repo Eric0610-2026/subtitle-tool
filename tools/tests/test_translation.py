@@ -5,7 +5,7 @@ import unittest
 import json
 import tempfile
 import threading
-import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from subtitle_app.srt_utils import SubtitleBlock
@@ -196,6 +196,18 @@ class TestParseResponse(unittest.TestCase):
         self.client = TranslationClient(
                                         Path(tempfile.mktemp()), lambda *a: None)
 
+    def test_unverified_listener_never_receives_text(self):
+        from subtitle_app.translation import ApiUnavailableError
+        with patch("subtitle_app.translation.trusted_service", return_value=False), \
+                patch("urllib.request.build_opener") as opener, self.assertRaises(ApiUnavailableError):
+            self.client._call_api({"messages": ["private"]}, {})
+        opener.return_value.open.assert_not_called()
+
+    def test_invalid_response_log_omits_content(self):
+        with self.assertLogs("subtitle_app.translation", level="ERROR") as logs, self.assertRaises(RuntimeError):
+            self.client._parse_translation_response({"choices": [{"message": {"content": "private"}}]})
+        self.assertNotIn("private", str(logs.output))
+
     def test_response_formats(self):
         # OpenAI 格式
         resp = {"choices": [{"message": {"content": '{"items":[{"id":1,"zh":"你好"}]}'}}]}
@@ -322,14 +334,17 @@ class TestParagraphContext(unittest.TestCase):
             blocks = [SubtitleBlock(index=1, start=0, end=1, text="Hello one"),
                       SubtitleBlock(index=2, start=10, end=11, text="Hello two")]
             entered = threading.Event()
+            second = threading.Event()
             release = threading.Event()
-            calls = []
+            calls = {}
 
             def fake(texts, context="", depth=0):
-                calls.append((list(texts), context))
-                if len(calls) == 1:
-                    entered.set()      # 第一个批次开始且阻塞
-                    release.wait(5)
+                calls[texts[0]] = context
+                if texts[0] == "Hello one":
+                    entered.set()
+                    release.wait(15)
+                else:
+                    second.set()
                 return [{"id": i + 1, "zh": f"译{t}"} for i, t in enumerate(texts)]
 
             c._translate_batch = fake
@@ -340,17 +355,14 @@ class TestParagraphContext(unittest.TestCase):
             t.start()
             try:
                 self.assertTrue(entered.wait(3), "第一批应已开始")
-                deadline = time.time() + 3
-                while len(calls) < 2 and time.time() < deadline:
-                    time.sleep(0.05)
-                # 第一批仍在阻塞，第二批（不同段）已开始 → 未互相等待
-                self.assertGreaterEqual(len(calls), 2)
-                # 跨段批次没有可用的上文（两批互为独立段落）
-                self.assertEqual(calls[1][1], "")
+                self.assertTrue(second.wait(5), "第一批仍在阻塞时第二批应开始")
+                self.assertEqual(set(calls), {"Hello one", "Hello two"})
+                self.assertEqual(calls["Hello two"], "")
             finally:
                 release.set()
                 t.join(5)
             self.assertFalse(t.is_alive(), "translate_blocks 应正常结束")
+            self.assertEqual(len(out["r"]), 2)
 
 
 class TestRecursionProtection(unittest.TestCase):
@@ -589,6 +601,17 @@ class TestStopAndBreaker(unittest.TestCase):
         return [SubtitleBlock(index=i, start=i, end=i + 1, text=f"T{i}")
                 for i in range(1, n + 1)]
 
+    def test_invalid_checkpoint_kept_and_retranslated(self):
+        for raw in ("null", "[]", '{"done":[]}', '{"originals":null}'):
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as d:
+                state = Path(d) / "lesson.translate_state.json"
+                state.write_text(raw, encoding="utf-8")
+                client = self._client(d)
+                client._translate_batch = MagicMock(return_value=[{"id": 1, "zh": "一句译文"}])
+                result = client.translate_blocks(self._blocks(1), "en", True, state)
+                self.assertIn("一句译文", result[0])
+                self.assertEqual([p.read_text() for p in Path(d).glob("*.invalid")], [raw])
+
     def test_stop_check_aborts_pending_batches(self):
         """stop_check 置位后：不再发起新批次，未开始的批次被取消，抛 TranslationStopped"""
         from subtitle_app.translation import TranslationStopped
@@ -683,16 +706,16 @@ class TestStopAndBreaker(unittest.TestCase):
                 return [{"id": i + 1, "zh": t} for i, t in enumerate(texts)]
 
             c._translate_batch = fake
-            start = time.time()
+            executor = ThreadPoolExecutor(max_workers=1)
             try:
-                with self.assertRaises(RuntimeError):
-                    c.translate_blocks(self._blocks(6), "en", True,
-                                       translation_concurrency=1)
+                with patch("subtitle_app.translation.ThreadPoolExecutor", return_value=executor), \
+                        patch.object(executor, "shutdown", wraps=executor.shutdown) as shutdown:
+                    with self.assertRaisesRegex(RuntimeError, "无有效译文"):
+                        c.translate_blocks(self._blocks(6), "en", True, translation_concurrency=1)
+                    shutdown.assert_called_once_with(wait=False, cancel_futures=True)
             finally:
-                release.set()  # 放行在途线程，避免测试进程残留
-            elapsed = time.time() - start
-            self.assertLess(elapsed, 5,
-                            "熔断/停止后不应等待在途批次（旧实现会卡到 API 超时）")
+                release.set()
+                executor.shutdown(wait=True)
 
     def test_network_error_does_not_split(self):
         """网络不可达（ApiUnavailableError）不拆批递归：一次失败即中止"""

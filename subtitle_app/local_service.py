@@ -75,13 +75,18 @@ def _find_model() -> Optional[Path]:
         return None
 
 
+def trusted_service() -> bool:
+    from .windows_service import trusted_listener
+    return trusted_listener(_HOST, _PORT, _SERVER, _MODELS_DIR, _owned_proc)
+
+
 def _probe(timeout: float = 0.8) -> bool:
     """探测 127.0.0.1 上本地翻译服务的 /health 是否就绪（与应用翻译 URL 一致）"""
     url = f"http://{_HOST}:{_PORT}/health"
     try:
         req = urllib.request.Request(url, method="GET")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status == 200
+            return resp.status == 200 and resp.geturl() == url and trusted_service()
     except Exception:
         return False
 

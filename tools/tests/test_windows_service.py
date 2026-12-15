@@ -31,6 +31,16 @@ class ExternalServiceTest(unittest.TestCase):
     def stop(self):
         return service.stop_external_service("127.0.0.1", 8188, self.server, self.models)
 
+    def test_translation_rechecks_listener_and_process_generation(self):
+        with patch.object(service, "_verified_identity", None):
+            self.pids.side_effect = [{42}, {42}, {42}, {43}]
+            self.assertTrue(service.trusted_listener("127.0.0.1", 8188, self.server, self.models, None))
+            self.proc.creation_ticks.return_value += 100
+            self.assertFalse(service.trusted_listener("127.0.0.1", 8188, self.server, self.models, None))
+            self.proc.image_path.return_value = Path("F:/other.exe")
+            self.assertFalse(service.trusted_listener("127.0.0.1", 8188, self.server, self.models, None))
+            self.proc.terminate.assert_not_called()
+
     def test_verified_service_stops_and_closes_same_handle(self):
         ok, detail = self.stop()
         self.assertTrue(ok, detail)

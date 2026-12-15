@@ -4,6 +4,7 @@
 翻译阶段编排：调用 TranslationClient，组装双语/纯译文，落盘与 MKV 内嵌
 （注意：翻译客户端本身位于 translation.py，本模块仅负责 worker 侧流程编排）
 """
+import filecmp
 import logging
 import shutil
 import tempfile
@@ -15,7 +16,7 @@ from typing import Callable, Iterable, Optional
 
 from .config import cfg
 from .srt_utils import (
-    PREVIEW_BLOCK_LIMIT, SubtitleBlock, safe_stem, parse_srt, sanitize_blocks, write_srt,
+    SUB_EXTS, PREVIEW_BLOCK_LIMIT, SubtitleBlock, safe_stem, parse_srt, sanitize_blocks, write_srt,
     seconds_to_srt_time, has_chinese, to_simplified,
     load_json, save_json, IGNORE_FILE,
     match_video_for_subtitle, split_bilingual_subtitles, collapse_repeated_letters,
@@ -66,22 +67,50 @@ def _copy_unique_backup(source: Path, backup_dir: Path, name: str) -> Path:
     try:
         with destination, source.open("rb") as original:
             shutil.copyfileobj(original, destination)
-        shutil.copystat(source, target)
+        if not filecmp.cmp(source, target, shallow=False):
+            raise OSError("备份内容校验失败")
     except OSError:
         target.unlink(missing_ok=True)
         raise
     return target
 
 
-def _record_progress(work_dir, item: Path) -> None:
+def load_history(path: Path) -> dict:
+    """兼容早期对象数组，丢弃无效路径，保留其它有效条目。"""
+    data = load_json(path, {})
+    if not isinstance(data, dict):
+        data = {}
+    for key in ("done", "ignored"):
+        values = data.get(key)
+        paths = []
+        for value in values if isinstance(values, list) else ():
+            value = value.get("path") if isinstance(value, dict) else value
+            if isinstance(value, str) and value.strip() and "\x00" not in value:
+                paths.append(value)
+        data[key] = paths
+    if not isinstance(data.get("outputs"), dict):
+        data["outputs"] = {}
+    return data
+
+
+def _record_progress(work_dir, item: Path, output: Optional[Path] = None,
+                     opts: Optional[dict] = None) -> None:
     """记录已处理文件到 cache/.subtitle_ignore.json（加锁，防并行覆盖丢条目）"""
     with _progress_file_lock:
         progress_file = Path(work_dir) / IGNORE_FILE
-        progress_data = load_json(progress_file, {})
-        done_list = progress_data.setdefault("done", [])
+        progress_data = load_history(progress_file)
+        done_list = progress_data["done"]
         abs_path = str(item.resolve())
         if abs_path not in done_list:
             done_list.append(abs_path)
+        if output is not None and opts is not None:
+            translated = opts.get("translate_enabled", True)
+            progress_data["outputs"][abs_path] = {
+                "path": str(output.resolve()),
+                "translated": translated,
+                "target_lang": opts.get("target_lang", "zh") if translated else None,
+                "translation_only": opts.get("translation_only", False) if translated else False,
+            }
         # 清理历史里遗留的费用字段（功能已移除）
         progress_data.pop("file_cost", None)
         save_json(progress_file, progress_data)
@@ -176,10 +205,7 @@ def translate_only(source_srt: Path, output_dir: Path, item: Path,
         # 翻译成功后由下方清理逻辑删除；中断时保留供下次续翻。
         state_path = source_srt.with_name(source_srt.stem + ".translate_state.json")
         if state_path.exists():
-            done = load_json(state_path, {}).get("done", {})
-            if done:
-                post({"type": "log", "message": f"断点续翻：已翻译 {len(done)} 句，继续翻译剩余 {len(blocks) - len(done)} 句", "level": "INFO"})
-
+            post({"type": "log", "message": "发现断点续翻文件，将校验原文和翻译设置", "level": "INFO"})
         already_translated_idx = set()
         need_translate_idx = []
         for i, block in enumerate(blocks):
@@ -326,37 +352,25 @@ def translate_only(source_srt: Path, output_dir: Path, item: Path,
 def _finish_output(source_srt: Path, translated_srt: Path, output_dir: Path, item: Path,
                    idx: int, total: int, opts: dict, post: Callable,
                    blocks: list[SubtitleBlock], final_texts: list[str], cache_size: int) -> None:
-    work_dir = Path(opts["work_dir"])
     language = opts["language"]
     ffmpeg = opts.get("_ffmpeg")
     is_stopped = opts.get("_is_stopped")
     item_stem = safe_stem(item.name)
     is_video = item.suffix.lower() in set(cfg.srt.video_exts)
 
-    # ── 将原文字幕统一备份到 srt_backup 文件夹 ──
-    if source_srt and source_srt.exists():
-        backup_dir = _BACKUP_DIR
-        backup_dir.mkdir(parents=True, exist_ok=True)
+    def backup(path: Path, name: str, label: str) -> Optional[Path]:
         try:
-            bak_dest = _copy_unique_backup(source_srt, backup_dir, f"{safe_stem(source_srt.name)}{source_srt.suffix}")
-            post({"type": "log", "message": f"原文字幕已备份至 logs/srt_backup/{bak_dest.name}", "level": "INFO"})
-        except OSError as e:
-            logger.warning("备份原文字幕失败: %s", e)
-        _prune_backups(backup_dir, opts.get("backup_max_files", 50))
+            _BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+            copy = _copy_unique_backup(path, _BACKUP_DIR, name)
+            _prune_backups(_BACKUP_DIR, opts.get("backup_max_files", 50))
+            post({"type": "log", "message": f"{label}已备份至 logs/srt_backup/{copy.name}", "level": "INFO"})
+            return copy
+        except OSError as error:
+            post({"type": "log", "message": f"备份{label}失败，保留源文件：{error}", "level": "WARNING"})
+            return None
 
-    # ── 将翻译后的字幕也统一备份到 srt_backup 文件夹 ──
-    # 策略：始终保留 srt_backup 中的副本；工作区临时 SRT 仍可按原规则清理
-    if translated_srt and translated_srt.exists():
-        backup_dir = _BACKUP_DIR
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        # 用有意义的文件名区分原文和译文：视频名.translated.srt
-        bak_name = f"{item_stem}.translated.srt"
-        try:
-            bak_dest = _copy_unique_backup(translated_srt, backup_dir, bak_name)
-            post({"type": "log", "message": f"翻译字幕已备份至 logs/srt_backup/{bak_dest.name}", "level": "INFO"})
-        except OSError as e:
-            logger.warning("备份翻译字幕失败: %s", e)
-        _prune_backups(backup_dir, opts.get("backup_max_files", 50))
+    original_copy = backup(source_srt, f"{safe_stem(source_srt.name)}{source_srt.suffix}", "原文字幕")
+    output_copy = backup(translated_srt, f"{item_stem}.translated.srt", "翻译字幕")
 
     # ── 嵌入前暂停，供用户预览/编辑 ──
     pause_resp: Optional[PauseResponse] = None
@@ -393,17 +407,22 @@ def _finish_output(source_srt: Path, translated_srt: Path, output_dir: Path, ite
             elif pause_resp.modified_text is not None:
                 # 嵌入和失败回退共用用户确认的版本。
                 translated_srt.write_text(pause_resp.modified_text, encoding="utf-8")
-                try:
-                    _copy_unique_backup(translated_srt, _BACKUP_DIR, f"{item_stem}.edited.srt")
-                    _prune_backups(_BACKUP_DIR, opts.get("backup_max_files", 50))
-                except OSError as error:
-                    post({"type": "log", "message": f"备份修改后的字幕失败：{error}", "level": "WARNING"})
+                output_copy = backup(translated_srt, f"{item_stem}.edited.srt", "修改后的字幕")
                 post({"type": "log", "message": "使用修改后的字幕嵌入", "level": "INFO"})
 
     # ── 优先尝试内嵌字幕到 MKV ──
     # 视频文件：直接内嵌自身；字幕文件：找同名视频（找不到则只输出外挂字幕）
     if is_stopped and is_stopped():
         return
+
+    def backups_ready() -> bool:
+        try:
+            return bool(original_copy and output_copy and
+                        filecmp.cmp(original_copy, source_srt, shallow=False) and
+                        filecmp.cmp(output_copy, translated_srt, shallow=False))
+        except OSError:
+            return False
+
     mkv_ok = False
     if is_video and ffmpeg and pause_resp is not None and pause_resp.action == "skip":
         pass  # 用户选择跳过嵌入
@@ -424,22 +443,25 @@ def _finish_output(source_srt: Path, translated_srt: Path, output_dir: Path, ite
                     post({"type": "log", "message": f"✓ 内嵌字幕 MKV 完成: {mkv_path.name}", "level": "INFO"})
                     if is_stopped and is_stopped():
                         return
-                    # 清理临时文件
-                    _cleanup_files(post, [(translated_srt, "翻译临时字幕"), (source_srt, "原文字幕")],
-                                   stop_check=is_stopped)
-                    if is_stopped and is_stopped():
-                        return
-                    if video_path.exists():
-                        _safe_unlink(video_path, post, "原视频")
+                    if not backups_ready():
+                        post({"type": "log", "message": "备份不完整，保留原视频及源字幕", "level": "WARNING"})
+                    else:
+                        # 清理临时文件
+                        _cleanup_files(post, [(translated_srt, "翻译临时字幕"), (source_srt, "原文字幕")],
+                                       stop_check=is_stopped)
+                        if is_stopped and is_stopped():
+                            return
+                        if video_path.exists():
+                            _safe_unlink(video_path, post, "原视频")
                 else:
                     post({"type": "log", "message": "⚠️ 内嵌异常，已保留原文件（时长验证未通过，回退外挂字幕）", "level": "ERROR"})
                     try:
                         mkv_path.unlink(missing_ok=True)
                     except OSError:
                         pass
-    elif not is_video and ffmpeg:
+    elif item.suffix.lower() in SUB_EXTS and ffmpeg:
         # 已有字幕翻译：尝试匹配同名视频做内嵌
-        matched_video = match_video_for_subtitle(item, work_dir)
+        matched_video = match_video_for_subtitle(item, item.parent)
         srt_for_embed = translated_srt if (translated_srt and translated_srt.exists()) else None
         if matched_video and srt_for_embed:
             mkv_path, mkv_trusted = embed_subtitles_to_video(
@@ -454,14 +476,16 @@ def _finish_output(source_srt: Path, translated_srt: Path, output_dir: Path, ite
                 post({"type": "log", "message": f"✓ 内嵌字幕 MKV 完成: {mkv_path.name}", "level": "INFO"})
                 if is_stopped and is_stopped():
                     return
-                # 删除原视频与翻译后的字幕（两者均已备份/可重建）
-                if matched_video.exists():
-                    _safe_unlink(matched_video, post, "原视频")
-                if is_stopped and is_stopped():
-                    return
-                if source_srt and source_srt.exists():
-                    _safe_unlink(source_srt, post, "翻译字幕")
-                _cleanup_files(post, [(translated_srt, "翻译临时字幕")], stop_check=is_stopped)
+                if not backups_ready():
+                    post({"type": "log", "message": "备份不完整，保留原视频及源字幕", "level": "WARNING"})
+                else:
+                    if matched_video.exists():
+                        _safe_unlink(matched_video, post, "原视频")
+                    if is_stopped and is_stopped():
+                        return
+                    if source_srt and source_srt.exists():
+                        _safe_unlink(source_srt, post, "翻译字幕")
+                    _cleanup_files(post, [(translated_srt, "翻译临时字幕")], stop_check=is_stopped)
     if is_stopped and is_stopped():
         return
     # ── 内嵌失败或非视频 → 整理输出外挂字幕 ──
@@ -473,11 +497,20 @@ def _finish_output(source_srt: Path, translated_srt: Path, output_dir: Path, ite
         out_dir.mkdir(parents=True, exist_ok=True)
         final_srt = out_dir / f"{item_stem}.srt"
 
-        if translated_srt and translated_srt.exists():
-            shutil.copy2(str(translated_srt), str(final_srt))
-            translated_srt.unlink(missing_ok=True)
+        # 仅在原稿有可验证的副本时替换它。其它已有输出一律避让。
+        if final_srt.exists() and (final_srt != source_srt or not backups_ready()):
+            # 输出与备份分开处理，备份目录不可写时依然可以在媒体目录发布。
+            with tempfile.NamedTemporaryFile(dir=out_dir, prefix=f"{item_stem}.translated.",
+                                             suffix=".srt", delete=False) as reserved:
+                final_srt = Path(reserved.name)
+            try:
+                translated_srt.replace(final_srt)
+            except OSError:
+                final_srt.unlink(missing_ok=True)
+                raise
+            post({"type": "log", "message": f"保留已有字幕，另存为 {final_srt.name}", "level": "WARNING"})
         else:
-            write_srt(final_srt, blocks, final_texts)
+            translated_srt.replace(final_srt)
 
         post({"type": "progress", "percent": 100, "stage": "完成",
               "detail": f"字幕保存至: {final_srt}", "idx": idx, "total": total})
@@ -495,7 +528,11 @@ def _finish_output(source_srt: Path, translated_srt: Path, output_dir: Path, ite
         partial_path = source_srt.with_name(source_srt.stem + ".partial.srt")
         if partial_path.exists():
             _safe_unlink(partial_path, post, "旧部分字幕")
-    _record_progress(opts["work_dir"], item)
+    try:
+        _record_progress(opts["work_dir"], item, mkv_path if mkv_ok else final_srt, opts)
+    except OSError as error:
+        post({"type": "log", "level": "WARNING",
+              "message": f"输出已完成，但保存完成记录失败，重试时可能重新处理：{error}"})
     # 上报真实翻译完成计数（pipeline 提供回调；旧实现用文件序号，并行下失真）
     bump_translated = opts.get("_bump_translated")
     if bump_translated:

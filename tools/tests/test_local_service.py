@@ -117,12 +117,17 @@ class LocalServiceTest(unittest.TestCase):
 
     def test_probe_and_listening_detection(self):
         # 模拟响应和连接，不依赖本机端口占用或代理设置。
-        with patch.object(local_service.urllib.request, "urlopen") as urlopen:
+        with patch.object(local_service.urllib.request, "urlopen") as urlopen, \
+                patch.object(local_service, "trusted_service", return_value=True) as trusted:
             response = urlopen.return_value.__enter__.return_value
+            response.geturl.return_value = local_service.service_url_prefix() + "/health"
             for status in (200, 503):
                 with self.subTest(status=status):
                     response.status = status
                     self.assertEqual(local_service._probe(0.3), status == 200)
+            response.status = 200
+            trusted.return_value = False
+            self.assertFalse(local_service._probe(0.3))
             urlopen.side_effect = TimeoutError("timed out")
             self.assertFalse(local_service._probe(0.3))
 

@@ -3,6 +3,7 @@
 """pipeline.py 单元测试（适配当前代码，使用 mock 依赖）"""
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -62,14 +63,25 @@ class TestStartAndStop(unittest.TestCase):
     @patch("subtitle_app.pipeline.Transcriber")
     def test_start_stop_and_unstarted_safety(self, MockTranscriber):
         w = SubtitleWorker()
-        w.start([Path("test.mp4")], {"work_dir": "/tmp", "post": MagicMock()})
-        self.assertIsNotNone(w.thread)
-        self.assertTrue(w.thread.daemon)
-        self.assertTrue(w.thread.is_alive())
-        # stop 置位并让线程退出
-        w.stop()
-        self.assertTrue(w.stop_requested)
-        w.thread.join(timeout=2)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def blocked_run(jobs, opts):
+            entered.set()
+            release.wait(10)
+
+        with patch.object(w, "_run_impl", side_effect=blocked_run):
+            w.start([Path("test.mp4")], {"work_dir": "/tmp", "language": "auto", "post": MagicMock()})
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertIsNotNone(w.thread)
+                self.assertTrue(w.thread.daemon)
+                self.assertTrue(w.thread.is_alive())
+                w.stop()
+                self.assertTrue(w.stop_requested)
+            finally:
+                release.set()
+                w.thread.join(timeout=5)
         self.assertFalse(w.thread.is_alive())
         # 未 start 时 stop 应安全
         w2 = SubtitleWorker()
@@ -299,6 +311,26 @@ class TestTranscribeStage(unittest.TestCase):
                     patch("subtitle_app.muxer._verify_duration", return_value=(True, "")):
                 result = self.w._transcribe_stage(item, 1, 1, opts)
             self.assertIsNone(result)
+
+    @patch("subtitle_app.pipeline.find_tool", return_value="mock")
+    def test_retry_validates_recorded_numbered_output_and_target(self, _find):
+        with tempfile.TemporaryDirectory() as d:
+            item = Path(d) / "movie.mp4"
+            item.touch()
+            item.with_suffix(".mkv").touch()
+            item.with_suffix(".srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nHello\n")
+            actual = Path(d) / "movie_subbed_2.mkv"
+            actual.touch()
+            record = dict(path=str(actual), translated=True, target_lang="zh", translation_only=False)
+            opts = {**self.base_opts, "skip_completed": True, "translate_enabled": True,
+                    "target_lang": "zh", "_completed_paths": {item.resolve()},
+                    "_completed_outputs": {str(item.resolve()): record}}
+            with patch("subtitle_app.pipeline.valid_retry_video", return_value=True) as verify:
+                self.assertIsNone(self.w._transcribe_stage(item, 1, 1, opts))
+                verify.assert_called_once_with(item, actual, "mock", "mock")
+                for override in ({"target_lang": "en"}, {"translation_only": True}, {"_completed_outputs": {}}):
+                    self.assertIsNotNone(self.w._transcribe_stage(item, 1, 1, {**opts, **override}))
+                self.assertEqual(verify.call_count, 1)
 
     @patch("subtitle_app.pipeline.find_tool")
     def test_transcribe_stage_subtitle_resume_with_state(self, mock_find_tool):

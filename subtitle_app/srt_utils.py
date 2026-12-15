@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import shutil
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -173,9 +174,21 @@ def load_json(path: Path, default: Any = None) -> Any:
         return default
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, PermissionError, OSError) as e:
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
         logger.warning("JSON 读取失败 %s: %s", path, e)
         return default
+
+
+def save_subtitle(path: Path, text: str) -> None:
+    """只在同目录临时文件写入并关闭成功后替换字幕。"""
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", mode="w",
+                                      encoding="utf-8", delete=False)
+    try:
+        with tmp:
+            tmp.write(text)
+        Path(tmp.name).replace(path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 def save_json(path: Path, data: Any) -> None:
@@ -785,28 +798,25 @@ def find_existing_subtitle(video: Path) -> Optional[Path]:
 
 
 def match_video_for_subtitle(subtitle: Path, work_dir: Path) -> Optional[Path]:
-    """查找与字幕同名的视频文件（用于字幕内嵌）。
-
-    按视频基础名做前缀匹配（与 find_existing_subtitle 同策略），支持含点号的
-    文件名（如 Mr.Robot.S01E01.720p.zh.srt 匹配 Mr.Robot.S01E01.720p.mp4）；
-    精确同名优先于前缀匹配。优先返回非 .mkv 的视频：内嵌输出本身就是 .mkv，
-    避免匹配到同名 mkv 导致输出文件自覆盖；无其他格式时仍可回退到 .mkv。
-    """
-    sub_stem = safe_stem(subtitle.name)
-    for base_dir in (subtitle.parent, work_dir):
-        if not base_dir.exists():
+    """仅接受唯一的最佳匹配，避免同名容器或相似剧集导致误删。"""
+    if subtitle.suffix.lower() not in SUB_EXTS:
+        return None
+    stem = subtitle.stem.casefold()
+    for directory in dict.fromkeys((subtitle.parent, work_dir)):
+        if not directory.is_dir():
             continue
-        fallback = None
-        # 固定优先级：非 mkv 的常见容器优先（set 顺序不可靠）
-        for ext in sorted(VIDEO_EXTS, key=lambda e: e == ".mkv"):
-            for candidate in base_dir.glob(f"*{ext}"):
-                v_stem = safe_stem(candidate.name)
-                if v_stem == sub_stem:
-                    return candidate
-                if fallback is None and sub_stem.startswith(v_stem + "."):
-                    fallback = candidate
-        if fallback is not None:
-            return fallback
+        matches = []
+        for video in directory.iterdir():
+            if video.suffix.lower() not in VIDEO_EXTS or not video.is_file():
+                continue
+            name = video.stem.casefold()
+            if stem == name or (stem.startswith(name + ".") and
+                                re.fullmatch(r"[a-z]{2,3}(?:[-.][a-z]{2,4})*", stem[len(name) + 1:])):
+                matches.append(video)
+        if matches:
+            longest = max(len(v.stem) for v in matches)
+            best = [v for v in matches if len(v.stem) == longest]
+            return best[0] if len(best) == 1 else None
     return None
 
 

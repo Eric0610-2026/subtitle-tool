@@ -361,23 +361,34 @@ class SubtitleWorker:
         if skip_completed:
             has_state = any(sf.stem.lower().startswith(stem.lower() + ".")
                             for sf in output_dir.glob("*.translate_state.json"))
-            # 完成标记：视频看内嵌产物 .mkv，音频看翻译产物 {stem}.srt。
-            # 字幕文件的输出与输入同名（{stem}.srt 就是输入本身），存在性无法
-            # 区分"已完成"，一律不按文件存在跳过，避免断点续翻把待翻译的字幕误跳过。
-            # .mkv 输入时内嵌产物是 {stem}_subbed.mkv（muxer 避免自覆盖的命名），
-            # 若用 {stem}.mkv 作标记会指向输入文件本身——必然存在 → 误判"已完成"。
-            if is_video:
-                if item.suffix.lower() == ".mkv":
-                    done_marker = output_dir / f"{stem}_subbed.mkv"
-                else:
-                    done_marker = output_dir / f"{stem}.mkv"
-            else:
-                done_marker = final_srt if is_audio else None
+            # 旧记录缺少翻译模式，仅允许在不开启翻译时按旧规则检查。
+            records = opts.get("_completed_outputs", {})
+            key = str(item.resolve())
+            translated = opts.get("translate_enabled", True)
+            done_marker = None
+            if key in records:
+                record = records[key]
+                if (isinstance(record, dict) and record.get("translated") is translated
+                        and (not translated or (
+                            record.get("target_lang") == opts.get("target_lang", "zh")
+                            and record.get("translation_only") is opts.get("translation_only", False)))
+                        and isinstance(record.get("path"), str) and "\x00" not in record["path"]):
+                    output = Path(record["path"])
+                    if (output.parent == output_dir.resolve() and output != item.resolve()
+                            and (output.suffix.lower() == ".srt" or
+                                 (is_video and output.suffix.lower() == ".mkv"))):
+                        done_marker = output
+            elif not translated:
+                if is_video:
+                    suffix = "_subbed.mkv" if item.suffix.lower() == ".mkv" else ".mkv"
+                    done_marker = output_dir / f"{stem}{suffix}"
+                elif is_audio:
+                    done_marker = final_srt
             completed = False
             if (not has_state and done_marker is not None and done_marker.is_file()
                     and item.resolve() in opts.get("_completed_paths", ())):
                 try:
-                    if is_video:
+                    if done_marker.suffix.lower() == ".mkv":
                         completed = valid_retry_video(item, done_marker, ffmpeg, ffprobe)
                     else:
                         completed = any(block.text.strip() for block in parse_srt(done_marker))

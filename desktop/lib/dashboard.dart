@@ -914,12 +914,13 @@ class _DashboardState extends State<Dashboard> {
               quiet: true,
               action: canEdit
                   ? _run(() async {
+                      final version = state.previewVersion;
                       final offset = await readOffset(context);
                       if (offset == null) return;
                       final result = object(
                         await state.call('analyze', [preview.text, [], preview.paired, offset]),
                       );
-                      if (!mounted || state.preview != preview) return;
+                      if (!mounted || state.preview != preview || version != state.previewVersion) return;
                       state.setPreview(
                         PreviewData(
                           text: result['text'] as String,
@@ -937,8 +938,9 @@ class _DashboardState extends State<Dashboard> {
               quiet: true,
               action: canEdit
                   ? _run(() async {
+                      final version = state.previewVersion;
                       final path = await state.saveSubtitle(preview.text, preview.path);
-                      if (path == null || !mounted || state.preview != preview) return;
+                      if (path == null || !mounted || state.preview != preview || version != state.previewVersion) return;
                       state.setPreview(
                         PreviewData(
                           text: preview.text,
