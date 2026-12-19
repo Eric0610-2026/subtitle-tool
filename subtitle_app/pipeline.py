@@ -10,12 +10,13 @@ import logging
 import subprocess
 import threading
 import traceback
+from functools import cache
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from .srt_utils import (
     VIDEO_EXTS, AUDIO_EXTS, SUB_EXTS, safe_stem,
-    all_media_have_subtitles, find_existing_subtitle, find_tool,
+    find_existing_subtitle, find_tool,
     IGNORE_FILE, is_source_subtitle_stem, parse_srt,
 )
 from .muxer import valid_retry_video
@@ -24,6 +25,50 @@ from .translation import TranslationStopped
 from .translator import translate_stage
 
 logger = logging.getLogger(__name__)
+
+
+def _verified_retry_output(item: Path, final_srt: Path, opts: dict,
+                           ffmpeg: Optional[str], ffprobe: Optional[str]) -> Optional[Path]:
+    """只跳过与本次参数匹配且内容仍有效的已完成输出。"""
+    source = item.resolve()
+    if source not in opts.get("_completed_paths", ()):
+        return None
+    output_dir = item.parent
+    is_video = item.suffix.lower() in VIDEO_EXTS
+    # 旧记录缺少翻译模式，仅允许在不开启翻译时按旧规则检查。
+    records = opts.get("_completed_outputs", {})
+    key = str(source)
+    translated = opts.get("translate_enabled", True)
+    done_marker = None
+    if key in records:
+        record = records[key]
+        if (isinstance(record, dict) and record.get("translated") is translated
+                and (not translated or (
+                    record.get("target_lang") == opts.get("target_lang", "zh")
+                    and record.get("translation_only") is opts.get("translation_only", False)))
+                and isinstance(record.get("path"), str) and "\x00" not in record["path"]):
+            output = Path(record["path"])
+            if (output.parent == output_dir.resolve() and output != source
+                    and (output.suffix.lower() == ".srt" or
+                         (is_video and output.suffix.lower() == ".mkv"))):
+                done_marker = output
+    elif not translated:
+        if is_video:
+            suffix = "_subbed.mkv" if item.suffix.lower() == ".mkv" else ".mkv"
+            done_marker = output_dir / f"{final_srt.stem}{suffix}"
+        elif item.suffix.lower() in AUDIO_EXTS:
+            done_marker = final_srt
+    if done_marker is None or not done_marker.is_file():
+        return None
+    try:
+        if done_marker.suffix.lower() == ".mkv":
+            valid = valid_retry_video(item, done_marker, ffmpeg, ffprobe)
+        else:
+            valid = any(block.text.strip() for block in parse_srt(done_marker))
+        return done_marker if valid else None
+    except (OSError, ValueError, RuntimeError) as error:
+        logger.warning("无法验证已有输出 %s: %s", done_marker, error)
+        return None
 
 
 def _find_resume_subtitle(final_srt: Path) -> Optional[Path]:
@@ -210,11 +255,11 @@ class SubtitleWorker:
         translate_errors: List[Tuple[str, Exception, str]] = []
         checkpoint = opts.get("_is_stopped")
 
-        # ── 阶段 1：全部转写 ──
-        # 仅当确有文件需要真正转写时才清理本地翻译服务
-        #（纯字幕批 / 媒体都已有字幕时不必重启 llama-server）
-        if self._batch_needs_transcribe(jobs):
+        # 跳过和复用字幕都不占用 Whisper，每批仅在首次实际转写前释放翻译模型。
+        @cache
+        def prepare_whisper() -> None:
             self._prepare_transcribe_phase(opts, post)
+
         post({"type": "log", "message": f"阶段 1/2：开始转写 {total} 个文件（GPU 用于语音识别）…", "level": "INFO"})
         results: List[dict] = []
         transcribe_failures: List[str] = []
@@ -223,7 +268,7 @@ class SubtitleWorker:
                 break
             post({"type": "file_started", "path": str(item)})
             try:
-                result = self._transcribe_stage(item, idx, total, opts)
+                result = self._transcribe_stage(item, idx, total, opts, prepare_whisper)
             except Exception as e:
                 if self.stop_requested:
                     break
@@ -261,11 +306,11 @@ class SubtitleWorker:
             self.transcriber.release_model()
         except Exception as e:
             logger.warning("释放语音识别显存失败: %s", e)
-        post({"type": "log", "message": f"阶段 1/2 完成（{len(results)} 个字幕）。正在释放显存并准备翻译模型"
-                                        "（首次加载约需数十秒）…", "level": "INFO"})
+        post({"type": "log", "message": f"阶段 1/2 完成（{len(results)} 个字幕），开始处理字幕和输出。",
+              "level": "INFO"})
 
         # ── 阶段 2：全部翻译 + 自动嵌入（顺序执行，逐文件预览暂停可用）──
-        stage_opts = dict(opts)
+        stage_opts = dict(opts, _stop_requested=lambda: self.stop_requested)
         for r in results:
             if self.stop_requested or (checkpoint and checkpoint()):
                 break
@@ -303,15 +348,6 @@ class SubtitleWorker:
         else:
             post({"type": "done", "message": "所有任务处理完成！"})
 
-    @staticmethod
-    def _batch_needs_transcribe(jobs: List[Path]) -> bool:
-        """批内是否至少有一个「需要真正转写」的媒体文件。
-
-        纯字幕批（或媒体都已有同名外挂字幕）不需要 Whisper，
-        不必为此杀掉正在运行的本地翻译服务再重启（模型加载 10~60 秒）。
-        """
-        return not all_media_have_subtitles(jobs)
-
     def _prepare_transcribe_phase(self, opts: dict, post: Callable) -> None:
         """确需转写时关闭本地 Hy-MT2，包括经身份核实的外部服务，为 Whisper 腾显存。"""
         try:
@@ -324,7 +360,8 @@ class SubtitleWorker:
             logger.warning("转写前清理本地翻译服务失败: %s", e)
             post({"type": "log", "message": f"转写前关闭 Hy-MT2 失败：{e}", "level": "WARNING"})
 
-    def _transcribe_stage(self, item: Path, idx: int, total: int, opts: dict) -> Optional[dict]:
+    def _transcribe_stage(self, item: Path, idx: int, total: int, opts: dict,
+                          prepare_whisper: Optional[Callable[[], None]] = None) -> Optional[dict]:
         """转写阶段：跳过检查 → 音频提取 → Whisper 转写
         返回结果字典供翻译阶段消费，或 None 表示该文件已跳过"""
         post = opts["post"]
@@ -361,40 +398,8 @@ class SubtitleWorker:
         if skip_completed:
             has_state = any(sf.stem.lower().startswith(stem.lower() + ".")
                             for sf in output_dir.glob("*.translate_state.json"))
-            # 旧记录缺少翻译模式，仅允许在不开启翻译时按旧规则检查。
-            records = opts.get("_completed_outputs", {})
-            key = str(item.resolve())
-            translated = opts.get("translate_enabled", True)
-            done_marker = None
-            if key in records:
-                record = records[key]
-                if (isinstance(record, dict) and record.get("translated") is translated
-                        and (not translated or (
-                            record.get("target_lang") == opts.get("target_lang", "zh")
-                            and record.get("translation_only") is opts.get("translation_only", False)))
-                        and isinstance(record.get("path"), str) and "\x00" not in record["path"]):
-                    output = Path(record["path"])
-                    if (output.parent == output_dir.resolve() and output != item.resolve()
-                            and (output.suffix.lower() == ".srt" or
-                                 (is_video and output.suffix.lower() == ".mkv"))):
-                        done_marker = output
-            elif not translated:
-                if is_video:
-                    suffix = "_subbed.mkv" if item.suffix.lower() == ".mkv" else ".mkv"
-                    done_marker = output_dir / f"{stem}{suffix}"
-                elif is_audio:
-                    done_marker = final_srt
-            completed = False
-            if (not has_state and done_marker is not None and done_marker.is_file()
-                    and item.resolve() in opts.get("_completed_paths", ())):
-                try:
-                    if done_marker.suffix.lower() == ".mkv":
-                        completed = valid_retry_video(item, done_marker, ffmpeg, ffprobe)
-                    else:
-                        completed = any(block.text.strip() for block in parse_srt(done_marker))
-                except (OSError, ValueError, RuntimeError) as error:
-                    logger.warning("无法验证已有输出 %s: %s", done_marker, error)
-            if completed:
+            done_marker = None if has_state else _verified_retry_output(item, final_srt, opts, ffmpeg, ffprobe)
+            if done_marker is not None:
                 file_post({"type": "log", "message": f"跳过：{item.name} 已完成", "level": "INFO"})
                 file_post({"type": "progress", "percent": 100, "stage": "跳过",
                            "detail": "已完成，跳过", "total": total, "cache": 0})
@@ -449,6 +454,12 @@ class SubtitleWorker:
                 file_post({"type": "progress", "percent": 10, "stage": "读取字幕",
                            "detail": f"使用已有字幕: {existing.name}", "total": total, "cache": 0})
             else:
+                if self.stop_requested:
+                    return None
+                if prepare_whisper:
+                    prepare_whisper()
+                if self.stop_requested:
+                    return None
                 source_srt, detected_lang = self.transcriber.transcribe_video(
                     item, output_dir, {
                         **opts, "_ffmpeg": ffmpeg, "_ffprobe": ffprobe,

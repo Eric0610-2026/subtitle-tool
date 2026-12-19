@@ -285,6 +285,115 @@ class Transcriber:
             "transcribe": duration * speed,
         }
 
+    @staticmethod
+    def _read_checkpoint(path: Path, post: Callable) -> Tuple[List[SubtitleBlock], float]:
+        if not path.exists():
+            return [], 0.0
+        try:
+            parsed = parse_srt(path)
+            if parsed:
+                for block in parsed:
+                    block.text = collapse_repeated_letters(block.text)
+                resume_offset = parsed[-1].end
+                post({"type": "log",
+                      "message": (f"🔁 断点续转：已保存 {len(parsed)} 段，"
+                                  f"从 {fmt_duration(resume_offset)} 处恢复"),
+                      "level": "INFO"})
+                return parsed, resume_offset
+            logger.warning("断点文件为空，从头转写")
+        except Exception as e:
+            logger.warning("解析断点文件失败: %s，从头转写", e)
+        return [], 0.0
+
+    def _trim_for_resume(self, audio_path: Path, temp_dir: Path, ffmpeg: Optional[str],
+                         resume_offset: float, post: Callable) -> Tuple[Path, float]:
+        if not ffmpeg:
+            # 无法裁剪时若继续沿用旧段落，会从整段开头再转一遍旧内容导致 SRT 重复。
+            logger.warning("缺少 ffmpeg，无法按断点裁剪音频续转，回退为从头转写，避免字幕重复")
+            return audio_path, 0.0
+        trimmed_path = temp_dir / "audio_trimmed.wav"
+        trim_cmd = [
+            ffmpeg, "-y",
+            "-ss", str(resume_offset),
+            "-i", str(audio_path),
+            "-acodec", cfg.whisper.audio_codec,
+            "-ar", str(cfg.whisper.audio_sample_rate),
+            "-ac", str(cfg.whisper.audio_channels),
+            str(trimmed_path),
+        ]
+        trim_proc = subprocess.Popen(
+            trim_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW)
+        if self._register_proc:
+            self._register_proc(trim_proc)
+        trim_ok = True
+        try:
+            trim_proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            # 裁剪超时：终止进程，回退为从头转写。
+            # 旧实现让 TimeoutExpired 直接向上传播（转写失败），
+            # 且进程未被 kill 会残留运行，停止时也清理不到它。
+            trim_proc.kill()
+            try:
+                trim_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            logger.warning("音频裁剪超时（60s），已终止进程，回退为从头转写")
+            trim_ok = False
+        finally:
+            if self._unregister_proc:
+                self._unregister_proc(trim_proc)
+        if not trim_ok or trim_proc.returncode != 0 or not trimmed_path.exists():
+            logger.warning("音频裁剪失败，回退为从头转写")
+            return audio_path, 0.0
+        post({"type": "log",
+              "message": f"音频已裁剪：从 {fmt_duration(resume_offset)} 开始",
+              "level": "INFO"})
+        return trimmed_path, resume_offset
+
+    @staticmethod
+    def _append_segment(blocks: List[SubtitleBlock], seg, resume_offset: float) -> Optional[SubtitleBlock]:
+        """跳过空段，将时间戳还原到原片，并限制静音期间上一条字幕的延长时间。"""
+        text = collapse_repeated_letters(seg.text.strip())
+        if not text:
+            return None
+        # ── 偏移时间戳 ──
+        seg_start = seg.start + resume_offset
+        seg_end = seg.end + resume_offset
+        if blocks and seg_start - blocks[-1].end > cfg.whisper.silence_gap_seconds:
+            # 延长前一块字幕到下一段开始前 0.3 秒，
+            # 但限制延长不超过 silence_gap_seconds，防止长静音造出超长字幕
+            new_end = seg_start - 0.3
+            max_end = blocks[-1].end + cfg.whisper.silence_gap_seconds
+            if new_end > max_end:
+                new_end = max_end
+            blocks[-1] = SubtitleBlock(blocks[-1].index, blocks[-1].start,
+                                       new_end, blocks[-1].text)
+        block = SubtitleBlock(len(blocks) + 1, seg_start, seg_end, text)
+        blocks.append(block)
+        return block
+
+    @staticmethod
+    def _save_interrupted_transcript(partial_srt: Path, blocks: List[SubtitleBlock],
+                                     checkpoint_enabled: bool, post: Callable) -> None:
+        # ── 异常时保存断点 ──
+        if checkpoint_enabled:
+            try:
+                Transcriber._write_partial_srt(partial_srt, blocks)
+                logger.info("异常时已保存断点: %s (%d 段)", partial_srt, len(blocks))
+            except Exception as save_err:
+                logger.warning("保存断点失败: %s", save_err)
+        # 实时事件只发送前 100 段；中断时补齐全文，仍由界面保留冻结显示。
+        # 保存必须回写断点，不能生成会被下一次任务误认成品的同名 SRT。
+        try:
+            text = "\n\n".join(
+                f"{i}\n{b.timing}\n{b.text.strip()}"
+                for i, b in enumerate((b for b in blocks if b.text.strip()), 1))
+            post({"type": "preview", "message": text,
+                  "source_path": str(partial_srt)})
+        except Exception as preview_err:
+            logger.warning("同步中断字幕预览失败: %s", preview_err)
+
     def transcribe_video(self, video: Path, output_dir: Path, opts: dict) -> Tuple[Path, str]:
         post = opts["post"]
         checkpoint = opts.get("_is_stopped") or self.stop_check
@@ -307,36 +416,13 @@ class Transcriber:
                                                                  getattr(cfg.whisper, "checkpoint_interval", 30)))
         use_word_timestamps = opts.get("word_timestamps",
                                         getattr(cfg.whisper, "word_timestamps", False))
-        partial_srt: Optional[Path] = None
-        completed_blocks: List[SubtitleBlock] = []
-        resume_offset = 0.0
-
         with tempfile.TemporaryDirectory(prefix="subtitle_") as temp_dir_str:
             temp_dir = Path(temp_dir_str)
             audio_path = temp_dir / "audio.wav"
 
             # ── 检查断点文件 ──
             partial_srt = output_dir / f"{safe_stem(video.name)}.partial.srt"
-            if checkpoint_enabled and partial_srt.exists():
-                try:
-                    parsed = parse_srt(partial_srt)
-                    if parsed:
-                        for block in parsed:
-                            block.text = collapse_repeated_letters(block.text)
-                        completed_blocks = parsed
-                        resume_offset = parsed[-1].end
-                        post({"type": "log",
-                              "message": (f"🔁 断点续转：已保存 {len(completed_blocks)} 段，"
-                                          f"从 {fmt_duration(resume_offset)} 处恢复"),
-                              "level": "INFO"})
-                    else:
-                        logger.warning("断点文件为空，从头转写")
-                except Exception as e:
-                    logger.warning("解析断点文件失败: %s，从头转写", e)
-                    completed_blocks = []
-                    resume_offset = 0.0
-
-            blocks: List[SubtitleBlock] = list(completed_blocks)
+            blocks, resume_offset = self._read_checkpoint(partial_srt, post) if checkpoint_enabled else ([], 0.0)
             try:
                 duration = self.get_duration(video, ffprobe) if ffprobe else 0.0
                 if checkpoint and checkpoint():
@@ -377,56 +463,12 @@ class Transcriber:
                     raise RuntimeError("用户停止")
                 # ── 断点续转：裁剪音频（从已转写位置之后开始）──
                 if checkpoint_enabled and resume_offset > 0.0:
-                    if not ffmpeg:
-                        # 无法裁剪时若继续沿用旧段落，会从整段开头再转一遍旧内容导致 SRT 重复。
-                        logger.warning("缺少 ffmpeg，无法按断点裁剪音频续转，回退为从头转写，避免字幕重复")
-                        resume_offset = 0.0
-                    else:
-                        trimmed_path = temp_dir / "audio_trimmed.wav"
-                        trim_cmd = [
-                            ffmpeg, "-y",
-                            "-ss", str(resume_offset),
-                            "-i", str(audio_path),
-                            "-acodec", cfg.whisper.audio_codec,
-                            "-ar", str(cfg.whisper.audio_sample_rate),
-                            "-ac", str(cfg.whisper.audio_channels),
-                            str(trimmed_path),
-                        ]
-                        trim_proc = subprocess.Popen(
-                            trim_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            creationflags=subprocess.CREATE_NO_WINDOW)
-                        if self._register_proc:
-                            self._register_proc(trim_proc)
-                        trim_ok = True
-                        try:
-                            trim_proc.wait(timeout=60)
-                        except subprocess.TimeoutExpired:
-                            # 裁剪超时：终止进程，回退为从头转写。
-                            # 旧实现让 TimeoutExpired 直接向上传播（转写失败），
-                            # 且进程未被 kill 会残留运行，停止时也清理不到它。
-                            trim_proc.kill()
-                            try:
-                                trim_proc.wait(timeout=5)
-                            except subprocess.TimeoutExpired:
-                                pass
-                            logger.warning("音频裁剪超时（60s），已终止进程，回退为从头转写")
-                            trim_ok = False
-                        finally:
-                            if self._unregister_proc:
-                                self._unregister_proc(trim_proc)
-                        if not trim_ok or trim_proc.returncode != 0 or not trimmed_path.exists():
-                            logger.warning("音频裁剪失败，回退为从头转写")
-                            resume_offset = 0.0
-                        else:
-                            audio_path = trimmed_path
-                            post({"type": "log",
-                                  "message": f"音频已裁剪：从 {fmt_duration(resume_offset)} 开始",
-                                  "level": "INFO"})
+                    audio_path, resume_offset = self._trim_for_resume(
+                        audio_path, temp_dir, ffmpeg, resume_offset, post)
 
                 if checkpoint and checkpoint():
                     raise RuntimeError("用户停止")
                 if not resume_offset:
-                    completed_blocks.clear()
                     blocks.clear()
 
                 model = self.load_whisper_model(
@@ -441,9 +483,9 @@ class Transcriber:
 
                 # ── 构建 initial_prompt（断点续转时提供上文语境）──
                 init_prompt: Optional[str] = None
-                if resume_offset > 0.0 and completed_blocks:
-                    context_n = min(5, len(completed_blocks))
-                    context_texts = [b.text for b in completed_blocks[-context_n:]]
+                if resume_offset > 0.0 and blocks:
+                    context_n = min(5, len(blocks))
+                    context_texts = [b.text for b in blocks[-context_n:]]
                     init_prompt = " ".join(context_texts)
                     post({"type": "log",
                           "message": f"传递上文语境（{context_n} 句）给 Whisper",
@@ -487,44 +529,26 @@ class Transcriber:
 
                 source_srt = output_dir / f"{safe_stem(video.name)}.{detected_lang}.srt"
                 # ── 从断点 segments 开始累积 ──
-                if completed_blocks:
+                if blocks:
                     t_post({"type": "preview", "message": "\n\n".join(
-                        f"{b.index}\n{b.timing}\n{b.text}" for b in completed_blocks[:PREVIEW_BLOCK_LIMIT])})
-                prev_end = resume_offset
+                        f"{b.index}\n{b.timing}\n{b.text}" for b in blocks[:PREVIEW_BLOCK_LIMIT])})
                 for seg in segments:
                     if checkpoint and checkpoint():
                         # 公共异常处理保存 checkpoint，避免停止时重复写盘。
                         raise RuntimeError("用户停止")
-                    # ── 跳过空文本的 segment（Whisper 在长静音段偶发输出空 seg）──
-                    text = collapse_repeated_letters(seg.text.strip())
-                    if not text:
+                    block = self._append_segment(blocks, seg, resume_offset)
+                    if block is None:
                         continue
-                    # ── 偏移时间戳 ──
-                    seg_start = seg.start + resume_offset
-                    seg_end = seg.end + resume_offset
-                    gap = seg_start - prev_end
-                    if gap > cfg.whisper.silence_gap_seconds and blocks:
-                        # 延长前一块字幕到下一段开始前 0.3 秒，
-                        # 但限制延长不超过 silence_gap_seconds，防止长静音造出超长字幕
-                        new_end = seg_start - 0.3
-                        max_end = blocks[-1].end + cfg.whisper.silence_gap_seconds
-                        if new_end > max_end:
-                            new_end = max_end
-                        blocks[-1] = SubtitleBlock(blocks[-1].index, blocks[-1].start,
-                                                   new_end, blocks[-1].text)
-                    blocks.append(SubtitleBlock(len(blocks) + 1, seg_start, seg_end, text))
-                    prev_end = seg_end
-                    pct_inner = (seg_end / duration) * 100 if duration > 0 else 0
-                    seg_time_str = seconds_to_srt_time(seg_start).split(",")[0]
+                    pct_inner = (block.end / duration) * 100 if duration > 0 else 0
+                    seg_time_str = seconds_to_srt_time(block.start).split(",")[0]
                     time_info = f"{seg_time_str} / {fmt_duration(duration)}" if duration > 0 else seg_time_str
                     t_post({"type": "progress", "percent": min(pct_inner, 100), "stage": "转写中",
                             "detail": f"{len(blocks)} 段 | {time_info} | {detected_lang}",
                             "generated": idx, "total": total})
                     if len(blocks) <= PREVIEW_BLOCK_LIMIT:
                         # 标准 SRT 块结构（序号/时间/文本），供预览表格解析
-                        time_range = f"{seconds_to_srt_time(seg_start)} --> {seconds_to_srt_time(seg_end)}"
                         t_post({"type": "preview_append",
-                                "message": f"{len(blocks)}\n{time_range}\n{text}"})
+                                "message": f"{block.index}\n{block.timing}\n{block.text}"})
                     # ── 定期写入断点文件 ──
                     if checkpoint_enabled and partial_srt and len(blocks) % checkpoint_interval == 0:
                         try:
@@ -562,24 +586,8 @@ class Transcriber:
                 t_post({"type": "log", "message": f"转写完成：{len(blocks)} 段字幕（{detected_lang}）", "level": "INFO"})
                 return source_srt, detected_lang
             except Exception:
-                # ── 异常时保存断点 ──
-                if checkpoint_enabled and partial_srt and blocks:
-                    try:
-                        Transcriber._write_partial_srt(partial_srt, blocks)
-                        logger.info("异常时已保存断点: %s (%d 段)", partial_srt, len(blocks))
-                    except Exception as save_err:
-                        logger.warning("保存断点失败: %s", save_err)
-                # 实时事件只发送前 100 段；中断时补齐全文，仍由界面保留冻结显示。
-                # 保存必须回写断点，不能生成会被下一次任务误认成品的同名 SRT。
                 if blocks:
-                    try:
-                        text = "\n\n".join(
-                            f"{i}\n{b.timing}\n{b.text.strip()}"
-                            for i, b in enumerate((b for b in blocks if b.text.strip()), 1))
-                        post({"type": "preview", "message": text,
-                              "source_path": str(partial_srt)})
-                    except Exception as preview_err:
-                        logger.warning("同步中断字幕预览失败: %s", preview_err)
+                    self._save_interrupted_transcript(partial_srt, blocks, checkpoint_enabled, post)
                 raise
 
     @staticmethod

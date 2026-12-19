@@ -307,6 +307,36 @@ class TestDesktopRegressions(unittest.TestCase):
         self.assertEqual(backend.jobs, [active, waiting])
         self.assertTrue(self.events[-1]["stopped"])
 
+    def test_queue_sizes_refresh_on_dispatch_and_readd_only(self):
+        backend = self.backend
+        paths = [self.root / f"{i}.mp4" for i in range(8)]
+        for path in paths:
+            path.touch()
+        backend.add(list(map(str, paths)))
+        paths[0].write_bytes(b"x" * 1024)
+
+        def run_batch(jobs, opts):
+            for path in jobs:
+                opts["post"]({"type": "file_completed", "path": str(path)})
+            opts["post"]({"type": "done"})
+
+        with patch.object(desktop_backend.srt, "fmt_file_size", wraps=desktop_backend.srt.fmt_file_size) as size, \
+                patch.object(backend, "launch", side_effect=lambda _kind, run, *args: run(*args)), \
+                patch.object(backend.worker, "start", side_effect=run_batch), \
+                patch.object(backend.worker, "thread", Mock()):
+            backend.change_queue("reorder", list(map(str, reversed(paths))))
+            self.assertEqual(size.call_count, 0)
+            backend.start_processing()
+            active = next(job for e in self.events if e["type"] == "queue"
+                          for job in e["jobs"] if job["active"] and job["path"] == str(paths[0]))
+            self.assertEqual(active["size"], "[1 KB]")
+            self.assertEqual(backend.jobs, [])
+            self.assertEqual(size.call_count, len(paths))
+            paths[0].write_bytes(b"x" * 2048)
+            backend.add([str(paths[0])], check_done=False)
+            self.assertEqual(backend.queue()[0]["size"], "[2 KB]")
+            self.assertEqual(size.call_count, len(paths) + 1)
+
     def test_pipeline_removes_each_completed_media_from_queue(self):
         backend = self.backend
         completed = self.root / "movie.mp4"

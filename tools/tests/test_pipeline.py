@@ -617,14 +617,18 @@ class TestRun(unittest.TestCase):
 
     @patch("subtitle_app.pipeline.translate_stage")
     @patch("subtitle_app.local_service.shutdown_service", return_value=(True, "Hy-MT2 已卸下"))
-    def test_run_staged_releases_whisper_and_forces_auto_embed(self, mock_shutdown, mock_translate):
+    @patch("subtitle_app.pipeline.find_tool", return_value="fake")
+    def test_run_staged_releases_whisper_and_forces_auto_embed(self, _tools, mock_shutdown, mock_translate):
         """阶段批量：转写后释放 Whisper 显存；转写前清理本地 Hy-MT2；
         阶段 2 顺序执行，pause_before_embed 逐文件生效；
         服务关闭失败时发 WARNING 提示"""
         mock_translate.return_value = None
 
-        self.w._transcribe_stage = lambda item, idx, total, opts: {
-            "path": str(item), "idx": idx, "total": total, "srt": 1, "item": item}
+        def transcribe(item, output_dir, opts):
+            mock_shutdown.assert_called_once()
+            return item.with_suffix(".srt"), "en"
+
+        self.w.transcriber.transcribe_video = MagicMock(side_effect=transcribe)
         releases = []
         self.w.transcriber.release_model = lambda: releases.append(1)
 
@@ -660,6 +664,36 @@ class TestRun(unittest.TestCase):
                  if c[0][0].get("level") == "WARNING"]
         self.assertTrue(warns, "服务关闭失败时应发出 WARNING 提示")
         self.assertIn("权限不足", warns[0]["message"])
+
+    @patch("subtitle_app.pipeline.find_tool", return_value="fake")
+    @patch("subtitle_app.pipeline.translate_stage")
+    @patch("subtitle_app.pipeline.valid_retry_video", return_value=True)
+    @patch("subtitle_app.local_service.shutdown_service")
+    def test_retry_without_whisper_preserves_service(self, shutdown, validate, translate, _tools):
+        opts = self._make_opts(concurrency=1)
+        with tempfile.TemporaryDirectory() as d:
+            item = Path(d) / "done.mp4"
+            item.touch()
+            item.with_suffix(".mkv").touch()
+            opts.update(skip_completed=True, _completed_paths={item.resolve()})
+            self.w.transcriber.transcribe_video = MagicMock()
+            self.w.transcriber.release_model = MagicMock()
+            self.w._run([item], opts)
+            validate.assert_called_once()
+            translate.assert_not_called()
+            self.assertTrue(any(c.args[0].get("skipped") for c in self.post.call_args_list))
+
+            existing = Path(d) / "existing.mp4"
+            resume = Path(d) / "resume.mp4"
+            for media in (existing, resume):
+                media.touch()
+                media.with_suffix(".en.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nHello\n")
+            resume.with_suffix(".en.translate_state.json").touch()
+            opts.update(translate_enabled=True)
+            self.w._run([existing, resume], opts)
+            self.assertEqual(translate.call_count, 2)
+            self.w.transcriber.transcribe_video.assert_not_called()
+            shutdown.assert_not_called()
 
     def test_transcribe_preparation_closes_service_without_translation(self):
         with patch("subtitle_app.local_service.shutdown_service", return_value=(True, "已卸下")) as stop:

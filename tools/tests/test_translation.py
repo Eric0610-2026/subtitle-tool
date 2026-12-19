@@ -326,6 +326,26 @@ class TestParagraphContext(unittest.TestCase):
             # 第二批带上第一批译文（段内上下文连续）
             self.assertIn("（上文）译Hello one", calls[1][1])
 
+    def test_context_uses_only_earlier_positions_in_source_order(self):
+        from subtitle_app.srt_utils import sentence_cache_key
+        with tempfile.TemporaryDirectory() as d:
+            c = self._client(d, batch_size=1)
+            blocks = [SubtitleBlock(i + 1, i, i + 1, text) for i, text in enumerate(
+                ["Start", "Cached", "Middle", "Start", "Restored", "Last"])]
+            c.cache[sentence_cache_key("Cached", c.model, True)] = "缓存"
+            state = Path(d) / "resume.json"
+            state.write_text(json.dumps({"target_lang": "zh", "originals": {"4": "Restored"},
+                                         "done": {"4": "恢复"}}), encoding="utf-8")
+            calls = []
+            c._translate_batch = self._fake_translate(calls)
+            with patch("subtitle_app.translation.CONTEXT_WINDOW", 3):
+                c.translate_blocks(blocks, "en", True, state)
+            self.assertEqual(calls, [
+                (["Start"], ""),
+                (["Middle"], "（上文）译Start\n（上文）缓存\n"),
+                (["Last"], "（上文）译Middle\n（上文）译Start\n（上文）恢复\n"),
+            ])
+
     def test_cross_para_batches_not_blocked(self):
         """不同段落的批次不互相等待：一批阻塞时另一批仍开始执行"""
         with tempfile.TemporaryDirectory() as d:
@@ -646,6 +666,7 @@ class TestStopAndBreaker(unittest.TestCase):
                 stop.set()
                 raise TimeoutError()
 
+            future.done.return_value = False
             future.result.side_effect = wait_for_result
             executor = MagicMock()
             executor.submit.return_value = future
@@ -732,6 +753,55 @@ class TestStopAndBreaker(unittest.TestCase):
         with self.assertRaises(ApiUnavailableError):
             c._translate_batch(["a", "b", "c", "d"])
         self.assertEqual(len(calls), 1, "网络类错误不应触发拆批重试")
+
+    def test_service_http_errors_stop_without_splitting_and_save_progress(self):
+        from urllib.error import HTTPError
+        from subtitle_app.translation import ApiUnavailableError
+        for code in (503, 429, 404):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as d:
+                state = Path(d) / "state.json"
+                client = self._client(d, batch_size=20)
+                blocks = self._blocks(40)
+                for i, block in enumerate(blocks):
+                    block.start, block.end = i * 10, i * 10 + 1
+                with patch("subtitle_app.translation.trusted_service", return_value=True), \
+                        patch("subtitle_app.translation.API_RETRY_COUNT", 3), \
+                        patch("subtitle_app.translation.time.sleep") as sleep, \
+                        patch("urllib.request.build_opener") as opener:
+                    request = opener.return_value.open
+                    request.side_effect = HTTPError(client.endpoint, code, "unavailable", {}, None)
+                    with self.assertRaisesRegex(ApiUnavailableError, str(code)):
+                        client.translate_blocks(blocks, "en", True, state)
+                self.assertEqual(request.call_count, 3)
+                self.assertEqual(sleep.call_count, 2)
+                data = json.loads(state.read_text(encoding="utf-8"))
+                self.assertEqual(len(data["originals"]), len(blocks))
+                self.assertEqual(data["done"], {})
+
+    def test_service_failure_during_plain_repair_preserves_prior_translations(self):
+        from subtitle_app.translation import ApiUnavailableError
+        with tempfile.TemporaryDirectory() as d:
+            c = self._client(d)
+            state = Path(d) / "state.json"
+            c._translate_batch = MagicMock(side_effect=[
+                [{"id": 1, "zh": "有效"}, {"id": 2, "zh": "T2"}], [{"id": 1, "zh": "T2"}]])
+            c._call_api = MagicMock(side_effect=ApiUnavailableError("HTTP 503"))
+            with self.assertRaises(ApiUnavailableError):
+                c.translate_blocks(self._blocks(2), "en", True, state)
+            c._call_api.assert_called_once()
+            self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["done"], {"0": "有效"})
+
+    def test_preview_rebuilds_only_for_batches_in_preview_range(self):
+        from subtitle_app.translation import _reassemble_blocks
+        with tempfile.TemporaryDirectory() as d:
+            c = self._client(d, batch_size=20)
+            c._translate_batch = lambda texts, *_: [{"zh": f"译{text}"} for text in texts]
+            previews = []
+            with patch("subtitle_app.translation._reassemble_blocks", wraps=_reassemble_blocks) as build:
+                result = c.translate_blocks(self._blocks(300), "en", True, on_preview=previews.append)
+            self.assertEqual(len(result), 300)
+            self.assertEqual(previews[-1], result[:100])
+            self.assertLessEqual(build.call_count, 7)  # 初始化、前 5 批和最终全文。
 
     def test_missing_fix_breaks_after_consecutive_failures(self):
         """补翻兜底熔断：连续 20 句无有效译文 → 放弃剩余补翻（不再拖死文件）"""

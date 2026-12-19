@@ -194,6 +194,35 @@ class TestEmbedCancellation(unittest.TestCase):
         self.assertEqual(existing.read_text(), "existing")
         self.assertTrue(self.media.exists())
 
+    def test_subtitle_input_embeds_only_with_verified_output_and_backups(self):
+        from subtitle_app.translator import translate_only
+        from subtitle_app.srt_utils import IGNORE_FILE, load_json
+        for trusted in (False, True):
+            with self.subTest(trusted=trusted), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                source = _make_srt(root / "clip.en.srt")
+                video = root / "clip.mp4"
+                video.write_bytes(b"source")
+                output = root / "clip.mkv"
+
+                def write_mkv(*args, **kwargs):
+                    output.write_bytes(b"output")
+                    return output, trusted
+
+                opts = {"work_dir": d, "language": "en", "translate_enabled": False, "_ffmpeg": "mock"}
+                events = []
+                with patch("subtitle_app.translator.embed_subtitles_to_video",
+                           side_effect=write_mkv) as embed:
+                    translate_only(source, root, source, 1, 1, opts, events.append)
+                embed.assert_called_once()
+                self.assertEqual(embed.call_args.args[0], video)
+                self.assertEqual(output.read_bytes(), b"output")
+                self.assertEqual(video.exists(), not trusted)
+                saved = Path(next(e["path"] for e in events if e["type"] == "output_path"))
+                self.assertEqual(saved, output if trusted else source)
+                self.assertTrue(saved.is_file())
+                self.assertEqual(load_json(root / IGNORE_FILE)["outputs"][str(source)]["path"], str(saved))
+
     def test_stop_during_embed_or_before_cleanup_preserves_sources(self):
         for stop_at in ("embed", "output", "cleanup"):
             with self.subTest(stop_at=stop_at):
@@ -316,14 +345,12 @@ class TestTranslateOnlyWithTranslation(unittest.TestCase):
         }
 
         def mock_client_side_effect(*args, **kwargs):
-            client = MagicMock()
-            if is_chinese_source:
-                # 返回原文（不翻译）
-                client.translate_blocks.return_value = [b.text for b in blocks]
-            else:
-                # 返回翻译文本
-                client.translate_blocks.return_value = [f"{b.text}（中文）" for b in blocks]
-            client.get_cache_size.return_value = 5
+            from subtitle_app.translation import TranslationClient
+            real = TranslationClient(*args, **kwargs)
+            real._translate_batch = MagicMock(side_effect=lambda texts, *_: [
+                {"id": i, "zh": f"{text}（中文）"} for i, text in enumerate(texts, 1)])
+            real._call_api_single_plain = MagicMock(side_effect=AssertionError("意外的单句请求"))
+            client = MagicMock(wraps=real)
             mocks["client"] = client
             return client
 
@@ -358,6 +385,57 @@ class TestTranslateOnlyWithTranslation(unittest.TestCase):
         self.assertEqual(writer.call_count, 1)
         output = next(p["path"] for p in posts if p["type"] == "output_path")
         self.assertIn("汉字", Path(output).read_text(encoding="utf-8"))
+
+    def test_fully_resolved_subtitles_do_not_require_service(self):
+        from subtitle_app.srt_utils import parse_srt, save_json, sentence_cache_key
+        from subtitle_app.local_service import local_model_name
+        from subtitle_app.translator import translate_only
+
+        for mode in ("cache", "checkpoint", "glossary"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                source = _make_srt(root / "test.en.srt", [_make_block(text="Alice")])
+                opts = {"work_dir": d, "language": "en", "translation_only": True}
+                state = root / "test.en.translate_state.json"
+                if mode == "cache":
+                    key = sentence_cache_key("Alice", local_model_name(), False)
+                    save_json(root / "cache/.subtitle_translation_cache.json", {key: "爱丽丝"})
+                elif mode == "checkpoint":
+                    save_json(state, {"target_lang": "zh", "originals": {"0": "Alice"},
+                                      "done": {"0": "爱丽丝"}})
+                else:
+                    opts["name_glossaries"] = {"zh": {"Alice": "爱丽丝"}}
+                events = []
+                with patch("subtitle_app.translator.ensure_running", return_value=(False, "不可用", False)) as service, \
+                        patch("subtitle_app.translation.TranslationClient._translate_batch") as request:
+                    translate_only(source, root, root / "test.mp3", 1, 1, opts, events.append)
+                service.assert_not_called()
+                request.assert_not_called()
+                self.assertEqual(parse_srt(root / "test.srt")[0].text, "爱丽丝")
+                self.assertEqual(events[-1]["type"], "file_completed")
+                self.assertFalse(state.exists())
+
+    def test_stop_while_loading_service_preserves_source(self):
+        from subtitle_app.translator import translate_only
+        source = _make_srt(self.d / "movie.en.srt")
+        original = source.read_bytes()
+        stopped = threading.Event()
+        opts = {"work_dir": str(self.d), "language": "en", "_stop_requested": stopped.is_set}
+        events = []
+
+        def loading(stop_check, on_progress):
+            self.assertFalse(stop_check())
+            stopped.set()
+            self.assertTrue(stop_check())
+            return False, "已取消加载", False
+
+        with patch("subtitle_app.translator.ensure_running", side_effect=loading) as service, \
+                patch("subtitle_app.translation.TranslationClient._translate_batch") as batch:
+            translate_only(source, self.d, self.d / "movie.mp4", 1, 1, opts, events.append)
+        service.assert_called_once()
+        batch.assert_not_called()
+        self.assertEqual(source.read_bytes(), original)
+        self.assertFalse(any(e["type"] in {"file_completed", "output_path", "error"} for e in events))
 
     def test_aborted_translation_preserves_source_and_resumes(self):
         from subtitle_app.translator import translate_only

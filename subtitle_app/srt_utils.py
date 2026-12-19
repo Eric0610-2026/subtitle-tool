@@ -762,31 +762,6 @@ def is_source_subtitle_stem(candidate: str, media: str) -> bool:
     return not any(marker in suffix for marker in ("backup", "bak", "translated", "partial"))
 
 
-def all_media_have_subtitles(jobs: List[Path]) -> bool:
-    """仅用于批次预检。逐目录匹配，实际处理时仍重新查找字幕。"""
-    pending: Dict[Path, set[str]] = {}
-    for job in jobs:
-        if job.suffix.lower() in VIDEO_EXTS or job.suffix.lower() in AUDIO_EXTS:
-            pending.setdefault(job.parent, set()).add(safe_stem(job.name).lower())
-
-    for directory, stems in pending.items():
-        for entry in directory.iterdir():
-            if entry.suffix.lower() not in SUB_EXTS:
-                continue
-            candidate = entry.stem.lower()
-            stems.discard(candidate)
-            # 带点的媒体名也可能是前缀，例如 lesson.1.en.srt。
-            for dot in re.finditer(r"\.", candidate):
-                prefix = candidate[:dot.start()]
-                if prefix in stems and is_source_subtitle_stem(candidate, prefix):
-                    stems.remove(prefix)
-            if not stems:
-                break
-        if stems:
-            return False
-    return True
-
-
 def find_existing_subtitle(video: Path) -> Optional[Path]:
     stem = safe_stem(video.name)
     for f in video.parent.iterdir():

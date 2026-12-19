@@ -16,10 +16,12 @@ import uuid
 import concurrent.futures
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from itertools import takewhile
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from .config import cfg
@@ -151,6 +153,7 @@ def normalize_name_glossaries(value) -> Dict[str, Dict[str, str]]:
     return result
 
 
+@lru_cache(maxsize=1024)
 def _name_pattern(name: str) -> str:
     """ASCII 英文姓名要求单词边界；日文姓名允许后接助词。"""
     escaped = re.escape(name)
@@ -165,17 +168,33 @@ def _name_pattern(name: str) -> str:
     return escaped
 
 
-def _name_spans(text: str, names: Iterable[str]) -> List[re.Match]:
-    """一次匹配，优先长姓名；重叠的短名不作为另一个人物。"""
-    ordered = sorted((name for name in names if name), key=len, reverse=True)
+@lru_cache(maxsize=64)
+def _name_regex(names: tuple[str, ...]) -> Optional[re.Pattern]:
+    """按名称顺序缓存组合表达式，保留同长度名称的匹配优先级。"""
+    ordered = sorted(filter(None, names), key=len, reverse=True)
     if not ordered:
-        return []
-    pattern = "|".join(f"(?:{_name_pattern(name)})" for name in ordered)
-    return list(re.finditer(pattern, text))
+        return None
+    return re.compile("|".join(f"(?:{_name_pattern(name)})" for name in ordered))
+
+
+def _name_spans(text: str, names: Iterable[str]) -> List[re.Match]:
+    pattern = _name_regex(tuple(names))
+    return list(pattern.finditer(text)) if pattern else []
+
+
+@lru_cache(maxsize=8)
+def _validation_patterns(entries: tuple[tuple[str, str], ...]) -> tuple[re.Pattern, ...]:
+    # 校验仍按原顺序逐个移除姓名，避免改变重叠姓名的判定。
+    names = dict(entries)
+    ordered = sorted(set(names) | set(names.values()), key=len, reverse=True)
+    return tuple(re.compile(_name_pattern(name)) for name in ordered)
 
 
 def _active_names(texts: Iterable[str], names: Dict[str, str]) -> Dict[str, str]:
-    found = {match.group() for text in texts for match in _name_spans(text, names)}
+    pattern = _name_regex(tuple(names))
+    if not pattern:
+        return {}
+    found = {match.group() for text in texts for match in pattern.finditer(text)}
     return {name: target for name, target in names.items() if name in found}
 
 
@@ -297,9 +316,9 @@ def _valid_translation(source: str, translated: Optional[str], target_lang: str,
         return False
     # 指定姓名允许保留假名。其他片假名专名与中文共存时交给人工检查。
     remainder = translated
-    for name in sorted(set((names or {}).keys()) | set((names or {}).values()),
-                       key=len, reverse=True):
-        remainder = re.sub(_name_pattern(name), "", remainder)
+    if names:
+        for pattern in _validation_patterns(tuple(names.items())):
+            remainder = pattern.sub("", remainder)
     if re.search(r"[\u3041-\u3096]{2,}", remainder):
         return False
     if re.search(r"[\u3040-\u30ff]", remainder) and not re.search(r"[\u3400-\u9fff]", remainder):
@@ -330,6 +349,19 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+@dataclass
+class _TranslationPlan:
+    """单个文件的句子位置、恢复结果和待翻译句子。重复原文只提交一次。"""
+    blocks: List[SubtitleBlock]
+    flat: List[Tuple[int, int, str]]
+    paragraphs: List[int]
+    originals: Dict[str, str]
+    translated: Dict[int, str]
+    pending: Dict[str, List[int]]
+    is_bilingual: bool
+    state_path: Optional[Path]
+
+
 class TranslationClient:
     """翻译客户端：句子级缓存 + 批量翻译 + 断点续翻
 
@@ -341,7 +373,8 @@ class TranslationClient:
     def __init__(self, cache_path: Path, post_ui: Callable,
                  batch_size: int = None, target_lang: str = "zh",
                  send_all: bool = False,
-                 name_translations: Optional[Dict[str, str]] = None):
+                 name_translations: Optional[Dict[str, str]] = None,
+                 prepare_service: Optional[Callable[[], None]] = None):
         if batch_size is None:
             batch_size = cfg.translation.batch_size
         # 钳位：0/负数会导致分批 `range(0, len, 0)` 抛 ValueError、`// 0` 抛 ZeroDivisionError
@@ -354,14 +387,17 @@ class TranslationClient:
         self.model = local_model_name()
         self.target_lang = target_lang
         self.name_translations = dict(name_translations or {})
+        self._prepare_service = prepare_service
         fingerprint = hashlib.sha256(json.dumps(
             self.name_translations, ensure_ascii=False, sort_keys=True
         ).encode("utf-8")).hexdigest() if self.name_translations else ""
         fingerprint = f"v2:{fingerprint}" if fingerprint else ""
         self._glossary_fingerprint = fingerprint
         self._cache_model = f"{self.model}:names:{fingerprint}" if fingerprint else self.model
-        # 大型公共人名表只在本批原文实际出现时加入提示，避免每次请求塞入整张表。
-        self.system_prompt = make_prompt(target_lang)
+        # 冻结人名表后预编译原文匹配与译文校验所需的表达式。
+        if self.name_translations:
+            _name_regex(tuple(self.name_translations))
+            _validation_patterns(tuple(self.name_translations.items()))
         # 进程级共享缓存：并发流水线中所有 client 共享同一内存 dict，
         # 配合全局锁保证写盘串行，避免后写覆盖先写导致缓存丢失
         self.cache: Dict[str, str] = _get_shared_cache(cache_path)
@@ -369,7 +405,6 @@ class TranslationClient:
         self.post_ui = post_ui
         self._cache_lock = _shared_cache_lock
         self._stop_check: Optional[Callable[[], bool]] = None
-
 
     def translate_blocks(self, blocks: List[SubtitleBlock], source_lang: str,
                          is_bilingual: bool, state_path: Optional[Path] = None,
@@ -380,28 +415,100 @@ class TranslationClient:
         self._stop_check = stop_check
         if source_lang.startswith("zh") and self.target_lang.startswith("zh"):
             return [block.text for block in blocks]
-        # Step 0: 按时间间隔划分段落
-        para_of_block: List[int] = []
-        current_para = 0
-        para_of_block.append(current_para)
-        for i in range(1, len(blocks)):
-            gap = blocks[i].start - blocks[i - 1].end
-            if gap > PARAGRAPH_GAP:
-                current_para += 1
-            para_of_block.append(current_para)
-
-        # Step 1: 展开为句子
-        flat: List[Tuple[int, int, str]] = []
-        gsid_to_para: List[int] = []
-        for bidx, block in enumerate(blocks):
-            para = para_of_block[bidx]
-            for sent in split_sentences(block.text):
-                flat.append((len(flat), bidx, sent))
-                gsid_to_para.append(para)
+        plan = self._prepare_translation(blocks, is_bilingual, state_path)
+        flat, sent_trans = plan.flat, plan.translated
         if not flat:
             return [block.text for block in blocks]
 
-        # Step 2: 缓存命中 + 断点恢复（空串不算已完成，避免永久漏翻）
+        preview_blocks = blocks[:PREVIEW_BLOCK_LIMIT] if on_preview else []
+        preview_sentences = list(takewhile(lambda entry: entry[1] < len(preview_blocks), flat))
+        last_preview = [""] * len(preview_blocks)
+
+        def publish_preview(first_id: int = 0) -> None:
+            nonlocal last_preview
+            # 句子按原文顺序去重，最早一句已越过预览区时整批都不影响预览。
+            if on_preview is None or first_id >= len(preview_sentences):
+                return
+            with self._cache_lock:
+                translations = {gsid: sent_trans.get(gsid, "") for gsid, _, _ in preview_sentences}
+            pending = {index for gsid, index, _ in preview_sentences if not translations[gsid]}
+            texts = _reassemble_blocks(preview_blocks, preview_sentences, translations)
+            texts = ["" if index in pending or text == block.text else text
+                     for index, (block, text) in enumerate(zip(preview_blocks, texts))]
+            if texts != last_preview:
+                last_preview = texts
+                on_preview(texts)
+
+        publish_preview()
+        if not plan.pending:
+            # 断点、人名表或缓存已提供全部译文。
+            result_texts = _reassemble_blocks(blocks, flat, sent_trans)
+            self.post_ui({
+                "type": "progress", "percent": 100,
+                "stage": "翻译", "detail": f"翻译完成（复用已有译文，共 {len(blocks)} 条）",
+                "total": len(blocks), "cache": len(self.cache),
+            })
+            return result_texts
+
+        try:
+            if stop_check and stop_check():
+                raise TranslationStopped()
+            if self._prepare_service:
+                self._prepare_service()
+            self._translate_batches(plan, translation_concurrency, publish_preview)
+            self._repair_missing(plan, publish_preview)
+            if stop_check and stop_check():
+                raise TranslationStopped()
+        except Exception:
+            # 停止、服务中断、空批熔断都保留已完成的译文。
+            self._save_state(plan)
+            self._save_cache()
+            raise
+
+        missing_indexes = [block_index for gsid, block_index, _ in flat if not sent_trans.get(gsid, "").strip()]
+        missing_count = len(missing_indexes)
+        if missing_count == len(flat):
+            self._save_cache()
+            raise IncompleteTranslation(_reassemble_blocks(blocks, flat, sent_trans), missing_count)
+        if missing_count:
+            if fallback_indexes is not None:
+                fallback_indexes.update(missing_indexes)
+            self.post_ui({
+                "type": "log",
+                "message": f"补翻后仍有 {missing_count}/{len(flat)} 句无有效译文，"
+                           "这些句子保留原文，继续输出字幕与视频内嵌",
+                "level": "WARNING",
+            })
+
+        # 补翻结束后告知 UI 完成，缺失句由组装逻辑保留原文。
+        self.post_ui({
+            "type": "progress", "percent": 100,
+            "stage": "翻译", "detail": (
+                f"翻译处理完成（共 {len(blocks)} 条，{missing_count} 句保留原文）"
+                if missing_count else f"翻译完成（共 {len(blocks)} 条）"),
+            "total": len(blocks), "cache": len(self.cache),
+        })
+
+        # 拼回块（允许部分句成功时仍输出已有译文，不再整块丢弃）
+        result_texts = _reassemble_blocks(blocks, flat, sent_trans)
+
+        self._save_cache()
+        return result_texts
+
+    def _prepare_translation(self, blocks: List[SubtitleBlock], is_bilingual: bool,
+                             state_path: Optional[Path]) -> _TranslationPlan:
+        """按时间划分段落，优先复用有效断点、指定姓名和句子缓存。"""
+        flat: List[Tuple[int, int, str]] = []
+        gsid_to_para: List[int] = []
+        para = 0
+        for bidx, block in enumerate(blocks):
+            if bidx and block.start - blocks[bidx - 1].end > PARAGRAPH_GAP:
+                para += 1
+            for sent in split_sentences(block.text):
+                flat.append((len(flat), bidx, sent))
+                gsid_to_para.append(para)
+
+        # 缓存命中 + 断点恢复（空串不算已完成，避免永久漏翻）
         sent_trans: Dict[int, str] = {}
         # 构建原文映射（用于断点恢复时的内容校验）
         sent_originals: Dict[str, str] = {str(gsid): sent for gsid, _, sent in flat}
@@ -419,15 +526,14 @@ class TranslationClient:
                 and state.get("name_glossary", "") == self._glossary_fingerprint
             ) else {}
             saved_originals = state.get("originals", {})
-            for entry in flat:
-                gsid = entry[0]
+            for gsid, _, _ in flat:
                 gsid_str = str(gsid)
                 zh_done = done.get(gsid_str, "")
                 if (
                     isinstance(zh_done, str)
+                    and saved_originals.get(gsid_str) == sent_originals[gsid_str]
                     and _valid_translation(sent_originals[gsid_str], zh_done,
                                            self.target_lang, self.name_translations)
-                    and saved_originals.get(gsid_str) == sent_originals.get(gsid_str)
                 ):
                     sent_trans[gsid] = zh_done.strip()
 
@@ -435,15 +541,15 @@ class TranslationClient:
                 self.post_ui({"type": "log", "level": "INFO",
                               "message": f"断点续翻：已恢复 {len(sent_trans)}/{len(flat)} 句"})
 
-        to_translate: List[Tuple[int, str]] = []
-        for gsid, bidx, sent in flat:
+        pending: Dict[str, List[int]] = {}
+        for gsid, _, sent in flat:
             # 仅整句恰好为人名时直接使用指定译法；短日文名字不能做裸子串替换，
             # 否则可能把普通词中的相同假名误替换。句内人名由提示词指导模型。
             exact_name = self.name_translations.get(sent.strip())
             if exact_name:
                 sent_trans[gsid] = exact_name
                 continue
-            if gsid in sent_trans and str(sent_trans[gsid]).strip():
+            if gsid in sent_trans:
                 continue
             key = sentence_cache_key(sent, self._cache_model, is_bilingual, self.target_lang)
             cached = self.cache.get(key)
@@ -459,321 +565,194 @@ class TranslationClient:
                     with self._cache_lock:
                         self.cache.pop(key, None)
                 sent_trans[gsid] = ""
-                to_translate.append((gsid, sent))
+                pending.setdefault(sent, []).append(gsid)
 
-        preview_blocks = blocks[:PREVIEW_BLOCK_LIMIT] if on_preview else []
-        preview_sentences = list(takewhile(lambda entry: entry[1] < len(preview_blocks), flat))
-        last_preview = [""] * len(preview_blocks)
+        return _TranslationPlan(blocks, flat, gsid_to_para, sent_originals, sent_trans,
+                                pending, is_bilingual, state_path)
 
-        def publish_preview():
-            nonlocal last_preview
-            if on_preview is None:
-                return
-            with self._cache_lock:
-                translations = {gsid: sent_trans.get(gsid, "") for gsid, _, _ in preview_sentences}
-            pending = {index for gsid, index, _ in preview_sentences if not translations[gsid]}
-            texts = _reassemble_blocks(preview_blocks, preview_sentences, translations)
-            texts = ["" if index in pending or text == block.text else text
-                     for index, (block, text) in enumerate(zip(preview_blocks, texts))]
-            if texts != last_preview:
-                last_preview = texts
-                on_preview(texts)
-
-        publish_preview()
-
-        # 去重
-        text_to_gsid: Dict[str, List[int]] = {}
-        for gsid, sent in to_translate:
-            text_to_gsid.setdefault(sent, []).append(gsid)
-        unique_texts = list(text_to_gsid.keys())
-        if not unique_texts:
-            # 所有句子都命中缓存/断点状态，直接组装译文
-            result_texts = _reassemble_blocks(blocks, flat, sent_trans)
-            self.post_ui({
-                "type": "progress", "percent": 100,
-                "stage": "翻译", "detail": f"翻译完成（全部命中缓存，共 {len(blocks)} 条）",
-                "total": len(blocks), "cache": len(self.cache),
-            })
-            return result_texts
-
-        # Step 3: 批量翻译（多线程并发 API 调用）
-        effective_batch_size = len(unique_texts) if self.send_all else self.batch_size
-        total_batches = (len(unique_texts) + effective_batch_size - 1) // effective_batch_size
-        # 段落上下文：段号 → 该段已翻译完成的译文（作为后续批次的「上文」）。
-        # worker 内先等本段前一批完成（para_gate 的 future 链），再把译文入表，
-        # 保证段内严格有序；段间互不等待，保留并发。para_lock 保护并发追加。
-        para_lock = Lock()
-        para_context: Dict[int, List[str]] = {}
-        para_gate: Dict[int, concurrent.futures.Future] = {}
-        # 缓存命中/断点恢复的译文也算已完成的上文：预填，续翻后上下文才连续
-        for gsid, zh in sent_trans.items():
-            if zh and gsid < len(gsid_to_para):
-                p = gsid_to_para[gsid]
-                para_context.setdefault(p, []).append(zh)
-        for p in para_context:
-            para_context[p] = para_context[p][-CONTEXT_WINDOW:]
-
-        def _ctx_text(paras) -> str:
-            """拼接批次涉及段落的译文上文（每段截取 CONTEXT_WINDOW 条）"""
-            with para_lock:
-                lines = []
-                for p in sorted(paras):
-                    for ctx in para_context.get(p, [])[-CONTEXT_WINDOW:]:
-                        lines.append(f"{CONTEXT_PREFIX}{ctx}")
-            return "\n".join(lines) + "\n" if lines else ""
-
-        with _executor_scope(translation_concurrency) as executor:
-            batch_futures: List[tuple] = []
-            self.post_ui({
-                "type": "log",
-                "message": f"开始提交翻译批次：共 {total_batches} 批（{len(unique_texts)} 句）",
-                "level": "INFO",
-            })
-            for batch_idx in range(0, len(unique_texts), effective_batch_size):
-                if stop_check is not None and stop_check():
-                    self._abort_translation(batch_futures, state_path,
-                                            sent_originals, sent_trans)
-                    raise TranslationStopped()
-                batch = unique_texts[batch_idx:batch_idx + effective_batch_size]
-                batch_id = batch_idx // self.batch_size + 1
-                para_ids = set()
-                for text in batch:
-                    for gsid in text_to_gsid.get(text, []):
-                        if gsid < len(gsid_to_para):
-                            para_ids.add(gsid_to_para[gsid])
-                # gate = 本批涉及段落的「前一批」future；提交时取好传进 worker，
-                # worker 不读 para_gate，避免读到主线程后续覆盖的 gate
-                gates = [para_gate[p] for p in para_ids if p in para_gate]
-
-                def _job(batch=batch, gates=gates, para_ids=para_ids):
-                    # 用户停止：不再发起新的 API 调用（在途请求无法中断，自然结束）
-                    if stop_check is not None and stop_check():
-                        raise TranslationStopped()
-                    # 段内有序：前一批的译文已被它的 worker 应用进 para_context
-                    for g in gates:
-                        g.result()
-                    context_text = _ctx_text(para_ids)
-                    translations = self._translate_batch(batch, context_text, 0)
-                    applied = _apply_batch_translations(
-                        batch, translations, text_to_gsid, sent_trans,
-                        self.cache, self._cache_lock, self._cache_model,
-                        is_bilingual, self.target_lang, self.name_translations)
-                    with para_lock:
-                        for orig_text, zh_text in applied:
-                            if not zh_text:
-                                continue
-                            for gsid in text_to_gsid.get(orig_text, []):
-                                if gsid < len(gsid_to_para):
-                                    para = gsid_to_para[gsid]
-                                    para_context.setdefault(para, []).append(zh_text)
-                                    para_context[para] = para_context[para][-CONTEXT_WINDOW:]
-                    # 返回本批有效译文数（0 = 整批无产出，供空批熔断统计）
-                    return sum(1 for _, zh in applied if zh)
-
-                future = executor.submit(_job)
-                for p in para_ids:
-                    para_gate[p] = future
-                batch_futures.append((future, batch_id))
-
-            # 按提交顺序收结果（state 串行写盘；异常/停止时取消未开始的批次）
-            completed_count = 0
-            consecutive_empty = 0
-            for future, batch_id in batch_futures:
-                # 轮询等待，每隔 15s 发送心跳防止 UI 假死
-                while True:
-                    if stop_check is not None and stop_check():
-                        self._abort_translation(batch_futures, state_path,
-                                                sent_originals, sent_trans)
-                        raise TranslationStopped()
-                    try:
-                        applied_count = future.result(timeout=15)
-                        break
-                    except (concurrent.futures.TimeoutError, TimeoutError):
-                        slow_hint = "本地模型推理中"
-                        self.post_ui({
-                            "type": "progress",
-                            "percent": (completed_count / max(total_batches, 1)) * 95,
-                            "stage": "翻译",
-                            "detail": f"批次 {batch_id}/{total_batches} 仍在翻译中（{slow_hint}，已完成 {completed_count}/{total_batches} 批）",
-                            "total": len(blocks), "cache": len(self.cache),
-                        })
-                    except Exception:
-                        # 批次失败（含 curl 子进程超时等非 RuntimeError 异常）：
-                        # 先落盘断点，再取消未开始的批次，避免白烧 API
-                        self._abort_translation(batch_futures, state_path,
-                                                sent_originals, sent_trans)
-                        raise
-                # 空批熔断：连续多批没有任何有效译文 → API 不可用或全部拒译，
-                # 继续下去只会白烧请求并拖进漫长的补翻，直接中止本文件
-                if applied_count == 0:
-                    consecutive_empty += 1
-                    if consecutive_empty >= MAX_EMPTY_BATCHES:
-                        self.post_ui({
-                            "type": "log",
-                            "message": f"连续 {MAX_EMPTY_BATCHES} 批无任何有效译文，"
-                                       f"判定本地翻译服务不可用，中止本文件（已完成的批次已保存）",
-                            "level": "ERROR",
-                        })
-                        self._abort_translation(batch_futures, state_path,
-                                                sent_originals, sent_trans)
-                        missing_count = sum(not sent_trans.get(gsid, "").strip()
-                                            for gsid, _, _ in flat)
-                        raise IncompleteTranslation(
-                            _reassemble_blocks(blocks, flat, sent_trans), missing_count)
-                else:
-                    consecutive_empty = 0
-                    publish_preview()
-                # 崩溃后最多重做 4 批；主动停止/异常仍由 _abort_translation 立即落盘。
-                if state_path and (completed_count == 0
-                                   or (completed_count + 1) % STATE_CHECKPOINT_BATCHES == 0
-                                   or completed_count + 1 == total_batches):
-                    save_json(state_path, {
-                        "target_lang": self.target_lang,
-                        "name_glossary": self._glossary_fingerprint,
-                        "done": _snapshot_done(sent_trans, self._cache_lock),
-                        "originals": sent_originals,
-                        "updated_at": datetime.now().isoformat(),
-                    })
-                completed_count += 1
-                self.post_ui({
-                    "type": "progress",
-                    "percent": (completed_count / max(total_batches, 1)) * 95,
-                    "stage": "翻译",
-                    "detail": f"批次 {completed_count}/{total_batches} 完成",
-                    "total": len(blocks), "cache": len(self.cache),
-                })
-
-        # Step 3b: 漏译句子单条补翻（空 zh / 未回填）
-        missing = [(gsid, sent) for gsid, bidx, sent in flat
-                   if not str(sent_trans.get(gsid, "")).strip()]
-        if missing:
-            self.post_ui({
-                "type": "log",
-                "message": f"检测到 {len(missing)} 句未译成功，开始单条补翻…",
-                "level": "WARNING",
-            })
-            # 按原文去重后逐条补
-            miss_map: Dict[str, List[int]] = {}
-            for gsid, sent in missing:
-                miss_map.setdefault(sent, []).append(gsid)
-            consec_fail = 0
-            for i, (orig, gsids) in enumerate(miss_map.items(), 1):
-                if stop_check is not None and stop_check():
-                    self._abort_translation(batch_futures, state_path,
-                                            sent_originals, sent_trans)
-                    raise TranslationStopped()
-                got_translation = False
-                try:
-                    items = self._translate_batch([orig], "", 0)
-                    zh = ""
-                    if items:
-                        it = items[0]
-                        if not it.get("zh") and it.get("en"):
-                            it["zh"] = it["en"]
-                        zh = str(it.get("zh") or "").strip()
-                    if not _valid_translation(orig, zh, self.target_lang, self.name_translations):
-                        # 最后兜底：纯文本单句
-                        plain = self._call_api_single_plain(orig)
-                        if plain:
-                            zh = str(plain[0].get("zh") or "").strip()
-                    zh = _enforce_name_translations(orig, zh, self.name_translations)
-                    if _valid_translation(orig, zh, self.target_lang, self.name_translations):
-                        key = sentence_cache_key(orig, self._cache_model, is_bilingual, self.target_lang)
-                        with self._cache_lock:
-                            self.cache[key] = zh
-                        for gsid in gsids:
-                            sent_trans[gsid] = zh
-                        got_translation = True
-                    else:
-                        logger.warning("单条补翻仍无有效译文，句子编号 %d", gsids[0])
-                except TranslationStopped:
-                    self._abort_translation(batch_futures, state_path, sent_originals, sent_trans)
-                    raise
-                except Exception as e:
-                    logger.warning("单条补翻失败，句子编号 %d，%s", gsids[0], type(e).__name__)
-                if got_translation:
-                    publish_preview()
-                # 熔断统计：异常/无译文/译文=原文（拒译）都算无进展，
-                # 连续过多说明 API 不可用，放弃剩余补翻避免拖死整个文件
-                consec_fail = 0 if got_translation else consec_fail + 1
-                if consec_fail >= MISSING_FIX_MAX_CONSEC_FAIL:
-                    self.post_ui({
-                        "type": "log",
-                        "message": f"连续 {consec_fail} 句补翻无有效译文，放弃剩余补翻"
-                                   f"（{len(miss_map) - i} 句未补，无译文处将保留原文）",
-                        "level": "WARNING",
-                    })
-                    break
-                if i % 10 == 0 or i == len(miss_map):
-                    self.post_ui({
-                        "type": "progress",
-                        "percent": 95 + 4 * (i / max(len(miss_map), 1)),
-                        "stage": "翻译",
-                        "detail": f"补翻进度 {i}/{len(miss_map)}",
-                        "total": len(blocks), "cache": len(self.cache),
-                    })
-            if state_path:
-                save_json(state_path, {
-                    "target_lang": self.target_lang,
-                    "name_glossary": self._glossary_fingerprint,
-                    "done": _snapshot_done(sent_trans, self._cache_lock),
-                    "originals": sent_originals,
-                    "updated_at": datetime.now().isoformat(),
-                })
-
-        if stop_check is not None and stop_check():
-            self._abort_translation(batch_futures, state_path, sent_originals, sent_trans)
-            raise TranslationStopped()
-
-        missing_indexes = [block_index for gsid, block_index, _ in flat if not sent_trans.get(gsid, "").strip()]
-        missing_count = len(missing_indexes)
-        if missing_count == len(flat):
-            self._abort_translation([], state_path, sent_originals, sent_trans)
-            raise IncompleteTranslation(_reassemble_blocks(blocks, flat, sent_trans), missing_count)
-        if missing_count:
-            if fallback_indexes is not None:
-                fallback_indexes.update(missing_indexes)
-            self.post_ui({
-                "type": "log",
-                "message": f"补翻后仍有 {missing_count}/{len(flat)} 句无有效译文，"
-                           "这些句子保留原文，继续输出字幕与视频内嵌",
-                "level": "WARNING",
-            })
-
-        # Step 4: 补翻结束后告知 UI 完成，缺失句由组装逻辑保留原文。
-        self.post_ui({
-            "type": "progress", "percent": 100,
-            "stage": "翻译", "detail": (
-                f"翻译处理完成（共 {len(blocks)} 条，{missing_count} 句保留原文）"
-                if missing_count else f"翻译完成（共 {len(blocks)} 条）"),
-            "total": len(blocks), "cache": len(self.cache),
-        })
-
-        # 拼回块（允许部分句成功时仍输出已有译文，不再整块丢弃）
-        result_texts = _reassemble_blocks(blocks, flat, sent_trans)
-
-        # 后台 I/O（保存缓存，用户已看到 100%）
-        self._save_cache()
-        return result_texts
-
-    def _abort_translation(self, batch_futures: List[tuple], state_path: Optional[Path],
-                           sent_originals: Dict[str, str], sent_trans: Dict[int, str]) -> None:
-        """中止本轮翻译：落盘断点 + 取消尚未开始的批次（在途批次自然结束）。
-
-        不取消的话，线程池里已提交的剩余批次会继续占用推理算力把时间跑完，
-        而结果随后被丢弃。
-        """
-        for f, _ in batch_futures:
-            f.cancel()
-        self._save_cache()
-        if state_path:
-            save_json(state_path, {
+    def _save_state(self, plan: _TranslationPlan) -> None:
+        if plan.state_path:
+            save_json(plan.state_path, {
                 "target_lang": self.target_lang,
                 "name_glossary": self._glossary_fingerprint,
-                "done": _snapshot_done(sent_trans, self._cache_lock),
-                "originals": sent_originals,
+                "done": _snapshot_done(plan.translated, self._cache_lock),
+                "originals": plan.originals,
                 "updated_at": datetime.now().isoformat(),
             })
+
+    def _batch_context(self, plan: _TranslationPlan, first_id: int) -> str:
+        """只取首句之前同段的已译句，缓存、断点和重复句也按原文位置取值。"""
+        lines = []
+        with self._cache_lock:
+            for pos in range(first_id - 1, -1, -1):
+                if len(lines) >= CONTEXT_WINDOW or plan.paragraphs[pos] != plan.paragraphs[first_id]:
+                    break
+                if text := plan.translated.get(pos):
+                    lines.append(f"{CONTEXT_PREFIX}{text}\n")
+        return "".join(reversed(lines))
+
+    def _translate_batches(self, plan: _TranslationPlan, concurrency: int,
+                           publish_preview: Callable[[int], None]) -> None:
+        texts = list(plan.pending)
+        size = len(texts) if self.send_all else self.batch_size
+        total = (len(texts) + size - 1) // size
+        gates: Dict[int, concurrent.futures.Future] = {}
+        futures = []
+        unavailable = Event()
+        stop_check = self._stop_check
+
+        def run_batch(batch, dependencies, first_id):
+            if stop_check and stop_check():
+                raise TranslationStopped()
+            # 只等待本段前一批。其他段可以并行，已回填的重复句仍按位置读取。
+            for previous in dependencies:
+                previous.result()
+            if unavailable.is_set():
+                raise ApiUnavailableError("本地翻译服务不可用")
+            try:
+                translations = self._translate_batch(batch, self._batch_context(plan, first_id), 0)
+            except ApiUnavailableError:
+                unavailable.set()
+                raise
+            applied = _apply_batch_translations(
+                batch, translations, plan.pending, plan.translated, self.cache,
+                self._cache_lock, self._cache_model, plan.is_bilingual,
+                self.target_lang, self.name_translations)
+            return sum(1 for _, text in applied if text)
+
+        self.post_ui({"type": "log", "level": "INFO",
+                      "message": f"开始提交翻译批次：共 {total} 批（{len(texts)} 句）"})
+        with _executor_scope(concurrency) as executor:
+            try:
+                for offset in range(0, len(texts), size):
+                    if stop_check and stop_check():
+                        raise TranslationStopped()
+                    batch = texts[offset:offset + size]
+                    first_id = plan.pending[batch[0]][0]
+                    paragraphs = {plan.paragraphs[i] for text in batch for i in plan.pending[text]}
+                    dependencies = {gates[p] for p in paragraphs if p in gates}
+                    future = executor.submit(run_batch, batch, dependencies, first_id)
+                    for p in paragraphs:
+                        gates[p] = future
+                    futures.append((future, first_id))
+
+                consecutive_empty = 0
+                for number, (future, first_id) in enumerate(futures, 1):
+                    count = self._wait_for_batch(future, number, total, len(plan.blocks))
+                    consecutive_empty = 0 if count else consecutive_empty + 1
+                    if consecutive_empty >= MAX_EMPTY_BATCHES:
+                        self.post_ui({
+                            "type": "log", "level": "ERROR",
+                            "message": f"连续 {MAX_EMPTY_BATCHES} 批无任何有效译文，"
+                                       "判定本地翻译服务不可用，中止本文件（已完成的批次已保存）",
+                        })
+                        missing = sum(not text for text in plan.translated.values())
+                        raise IncompleteTranslation(
+                            _reassemble_blocks(plan.blocks, plan.flat, plan.translated), missing)
+                    if count:
+                        publish_preview(first_id)
+                    if number in (1, total) or number % STATE_CHECKPOINT_BATCHES == 0:
+                        self._save_state(plan)
+                    self.post_ui({
+                        "type": "progress", "percent": number / total * 95,
+                        "stage": "翻译", "detail": f"批次 {number}/{total} 完成",
+                        "total": len(plan.blocks), "cache": len(self.cache),
+                    })
+            except Exception:
+                for future, _ in futures:
+                    future.cancel()
+                raise
+
+    def _wait_for_batch(self, future: concurrent.futures.Future, number: int,
+                        total: int, block_count: int) -> int:
+        while True:
+            if self._stop_check and self._stop_check():
+                raise TranslationStopped()
+            try:
+                return future.result(timeout=15)
+            except concurrent.futures.TimeoutError:
+                if future.done():
+                    # 超时也可能是任务本身的异常，已完成的任务不能无限轮询。
+                    return future.result()
+                self.post_ui({
+                    "type": "progress", "percent": (number - 1) / total * 95,
+                    "stage": "翻译",
+                    "detail": f"批次 {number}/{total} 仍在翻译中（本地模型推理中，已完成 {number - 1}/{total} 批）",
+                    "total": block_count, "cache": len(self.cache),
+                })
+
+    def _repair_missing(self, plan: _TranslationPlan, publish_preview: Callable[[int], None]) -> None:
+        flat, sent_trans = plan.flat, plan.translated
+        is_bilingual = plan.is_bilingual
+        stop_check = self._stop_check
+        missing = [(gsid, sent) for gsid, bidx, sent in flat
+                   if not str(sent_trans.get(gsid, "")).strip()]
+        if not missing:
+            return
+
+        self.post_ui({
+            "type": "log",
+            "message": f"检测到 {len(missing)} 句未译成功，开始单条补翻…",
+            "level": "WARNING",
+        })
+        # 按原文去重后逐条补
+        miss_map: Dict[str, List[int]] = {}
+        for gsid, sent in missing:
+            miss_map.setdefault(sent, []).append(gsid)
+        consec_fail = 0
+        for i, (orig, gsids) in enumerate(miss_map.items(), 1):
+            if stop_check is not None and stop_check():
+                raise TranslationStopped()
+            got_translation = False
+            try:
+                items = self._translate_batch([orig], "", 0)
+                zh = ""
+                if items:
+                    it = items[0]
+                    if not it.get("zh") and it.get("en"):
+                        it["zh"] = it["en"]
+                    zh = str(it.get("zh") or "").strip()
+                if not _valid_translation(orig, zh, self.target_lang, self.name_translations):
+                    # 最后兜底：纯文本单句
+                    plain = self._call_api_single_plain(orig)
+                    if plain:
+                        zh = str(plain[0].get("zh") or "").strip()
+                zh = _enforce_name_translations(orig, zh, self.name_translations)
+                if _valid_translation(orig, zh, self.target_lang, self.name_translations):
+                    key = sentence_cache_key(orig, self._cache_model, is_bilingual, self.target_lang)
+                    with self._cache_lock:
+                        self.cache[key] = zh
+                    for gsid in gsids:
+                        sent_trans[gsid] = zh
+                    got_translation = True
+                else:
+                    logger.warning("单条补翻仍无有效译文，句子编号 %d", gsids[0])
+            except (TranslationStopped, ApiUnavailableError):
+                raise
+            except Exception as e:
+                logger.warning("单条补翻失败，句子编号 %d，%s", gsids[0], type(e).__name__)
+            if got_translation:
+                publish_preview(gsids[0])
+            # 熔断统计：异常/无译文/译文=原文（拒译）都算无进展，
+            # 连续过多说明 API 不可用，放弃剩余补翻避免拖死整个文件
+            consec_fail = 0 if got_translation else consec_fail + 1
+            if consec_fail >= MISSING_FIX_MAX_CONSEC_FAIL:
+                self.post_ui({
+                    "type": "log",
+                    "message": f"连续 {consec_fail} 句补翻无有效译文，放弃剩余补翻"
+                               f"（{len(miss_map) - i} 句未补，无译文处将保留原文）",
+                    "level": "WARNING",
+                })
+                break
+            if i % 10 == 0 or i == len(miss_map):
+                self.post_ui({
+                    "type": "progress",
+                    "percent": 95 + 4 * (i / max(len(miss_map), 1)),
+                    "stage": "翻译",
+                    "detail": f"补翻进度 {i}/{len(miss_map)}",
+                    "total": len(plan.blocks), "cache": len(self.cache),
+                })
+        self._save_state(plan)
 
     def _translate_batch(self, texts: List[str], context: str = "", depth: int = 0) -> List[Dict]:
         """批量翻译，带递归深度限制防止栈溢出"""
@@ -873,7 +852,11 @@ class TranslationClient:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
                 e.close()
-                last_err = RuntimeError(f"HTTP {e.code}")
+                # 仅可能与请求内容、长度或拒译有关的错误沿用拆批兜底。
+                if e.code not in (400, 403, 413, 422):
+                    last_err = ApiUnavailableError(f"本地翻译服务不可用：HTTP {e.code}")
+                else:
+                    last_err = RuntimeError(f"HTTP {e.code}")
                 logger.warning("本地服务 HTTP 错误 (尝试 %d/%d): %s", attempt, API_RETRY_COUNT, e.code)
             except urllib.error.URLError as e:
                 last_err = ApiUnavailableError(f"本地服务连接失败: {type(e.reason).__name__}")
@@ -889,7 +872,7 @@ class TranslationClient:
                 logger.info("等待 %.1f 秒后重试...", delay)
                 time.sleep(delay)
         if last_err is None:
-            last_err = RuntimeError("API 请求失败（无具体错误）")
+            last_err = ApiUnavailableError("API 请求失败（无具体错误）")
         raise last_err
 
     def _call_api_single_plain(self, text: str) -> List[Dict]:
@@ -918,7 +901,7 @@ class TranslationClient:
                     if content:
                         return [{"id": 1, "zh": _enforce_name_translations(
                             text, content.strip(), self.name_translations)}]
-        except TranslationStopped:
+        except (TranslationStopped, ApiUnavailableError):
             raise
         except Exception as e:
             logger.warning("纯文本单句翻译也失败: %s，返回原文", type(e).__name__)

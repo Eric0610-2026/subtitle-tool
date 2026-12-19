@@ -91,6 +91,7 @@ class DesktopBackend:
                                       if isinstance(path, str) and Path(path).is_absolute()
                                       and Path(path).suffix.lower() in MEDIA_EXTS))
         self.saved_jobs = tuple(self.jobs)
+        self._queue_sizes: dict[Path, str] = {}
         self.resume = threading.Condition(self.lock)
         self.hold = False
         self.paused_at = None
@@ -183,7 +184,10 @@ class DesktopBackend:
         return updated
 
     def queue(self):
-        return [{"path": str(path), "name": path.name, "size": srt.fmt_file_size(path),
+        # 只保留当前队列的大小快照，逐项完成时无需重复访问剩余文件。
+        sizes = self._queue_sizes
+        self._queue_sizes = {p: sizes[p] if p in sizes else srt.fmt_file_size(p) for p in self.jobs}
+        return [{"path": str(path), "name": path.name, "size": self._queue_sizes[path],
                  "audio": path.suffix.lower() in srt.AUDIO_EXTS,
                  "ignored": path in self.ignored, "active": path in self.batch_paths}
                 for path in self.jobs]
@@ -475,6 +479,8 @@ class DesktopBackend:
                 self.results.add(jobs)
                 self.batch_paths = set(jobs)
                 seen.update(self.batch_paths)
+                for path in jobs:
+                    self._queue_sizes.pop(path, None)
                 self.publish_queue()
                 self.emit({"type": "batch", "total": len(jobs), "first": len(seen) == len(jobs)})
                 self.worker.start(jobs, {**opts, "post": post})
