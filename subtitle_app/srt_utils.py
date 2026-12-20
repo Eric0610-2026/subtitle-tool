@@ -24,6 +24,12 @@ logger = logging.getLogger(__name__)
 # 转写时仅发送前 100 段实时预览，完成或中断时会另发全文。
 PREVIEW_BLOCK_LIMIT = 100
 
+# 统一表意文字及扩展 A/B、部首、标点、全角字符、假名与韩文。
+_CJK_RE = re.compile(
+    r"[\u4e00-\u9fff\u3400-\u4dbf\U00020000-\U0002a6df\u2e80-\u2eff"
+    r"\u3000-\u303f\uff00-\uffef\u3040-\u309f\u30a0-\u30ff\uac00-\ud7af]"
+)
+
 # ── 常量（从 config.json 读取）──
 
 VIDEO_EXTS = set(cfg.srt.video_exts)
@@ -179,8 +185,8 @@ def load_json(path: Path, default: Any = None) -> Any:
         return default
 
 
-def save_subtitle(path: Path, text: str) -> None:
-    """只在同目录临时文件写入并关闭成功后替换字幕。"""
+def atomic_write_text(path: Path, text: str) -> None:
+    """只在同目录临时文件写入并关闭成功后替换目标，失败时保留原文件。"""
     tmp = tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", mode="w",
                                       encoding="utf-8", delete=False)
     try:
@@ -189,6 +195,10 @@ def save_subtitle(path: Path, text: str) -> None:
         Path(tmp.name).replace(path)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
+
+
+def save_subtitle(path: Path, text: str) -> None:
+    atomic_write_text(path, text)
 
 
 def save_json(path: Path, data: Any) -> None:
@@ -310,11 +320,11 @@ def check_subtitle_quality(
             messages.append(f"停留太短（{duration:.2f} 秒）")
         segments = text.split("\n", 1) if paired_preview else (text,)
         for segment in segments:
-            chars = [char for char in segment if not char.isspace()]
-            if not chars:
-                continue
-            max_cps = 12 if sum(map(is_cjk, chars)) * 2 >= len(chars) else 20
+            chars = "".join(segment.split())
             cps = len(chars) / duration
+            if cps <= 12:
+                continue
+            max_cps = 12 if len(_CJK_RE.findall(chars)) * 2 >= len(chars) else 20
             if cps > max_cps:
                 messages.append(f"阅读速度过快（{cps:.1f} 字符/秒，提示线 {max_cps}）")
                 break
@@ -322,7 +332,8 @@ def check_subtitle_quality(
     latest_end = -1
     latest_row = -1
     overlapping = set()
-    for start_ms, end_ms, row in sorted(intervals):
+    intervals.sort()
+    for start_ms, end_ms, row in intervals:
         if start_ms < latest_end:
             overlapping.update((latest_row, row))
         if end_ms > latest_end:
@@ -444,7 +455,7 @@ def wrap_subtitle_text(text: str,
         if len(line) <= max_chars:
             out_lines.append(line)
             continue
-        cjk_count = sum(1 for c in line if is_cjk(c))
+        cjk_count = len(_CJK_RE.findall(line))
         if cjk_count >= max(1, len(line) // 2):
             out_lines.extend(_wrap_cjk_line(line, max_chars))
         else:
@@ -527,7 +538,7 @@ def split_bilingual_subtitles(
 
     def single_line(text: str) -> str:
         lines = [line.strip() for line in text.splitlines() if line.strip()]
-        separator = "" if any(is_cjk(c) for c in text) else " "
+        separator = "" if _CJK_RE.search(text) else " "
         joined = separator.join(lines)
         return collapse_repeated_letters(joined) if collapse_repeats else joined
 
@@ -703,18 +714,7 @@ def sentence_cache_key(sentence: str, model: str, is_bilingual: bool,
 
 def is_cjk(ch: str) -> bool:
     """检测单个字符是否为 CJK 字符（统一函数，避免重复定义）"""
-    cp = ord(ch)
-    return any([
-        0x4E00 <= cp <= 0x9FFF,  # CJK 统一表意文字
-        0x3400 <= cp <= 0x4DBF,  # CJK 扩展 A
-        0x20000 <= cp <= 0x2A6DF,  # CJK 扩展 B
-        0x2E80 <= cp <= 0x2EFF,  # CJK 部首补充
-        0x3000 <= cp <= 0x303F,  # CJK 标点
-        0xFF00 <= cp <= 0xFFEF,  # 全角形式
-        0x3040 <= cp <= 0x309F,  # 平假名
-        0x30A0 <= cp <= 0x30FF,  # 片假名
-        0xAC00 <= cp <= 0xD7AF,  # 韩文
-    ])
+    return _CJK_RE.fullmatch(ch) is not None
 
 
 # ── 繁简转换 ──
@@ -899,6 +899,7 @@ class OverallProgress:
         self.transcribe_weight = max(0.0, min(100.0, transcribe_weight))
         self.translate_weight = 100.0 - self.transcribe_weight
         self._file_progress: list[float] = [0.0] * self.total
+        self._progress_sum = 0.0
         self._file_weights: list[Optional[float]] = [None] * self.total
         self.current_idx = 0
         self.current_within = 0.0
@@ -926,21 +927,24 @@ class OverallProgress:
             within = 100.0
         else:
             within = min(100.0, pct)
+        # 转写与翻译分阶段回访同一文件，替换旧贡献而非重复累加。
+        self._progress_sum = self._progress_sum - self._file_progress[file_idx] + within
         self._file_progress[file_idx] = within
         self.current_idx = idx
         self.current_within = within
-        overall = sum(self._file_progress) / self.total
+        overall = self._progress_sum / self.total
         return max(0.0, min(100.0, overall))
 
     def set_complete(self) -> None:
         self._file_progress = [100.0] * self.total
+        self._progress_sum = 100.0 * self.total
         self.current_idx = self.total
         self.current_within = 100.0
 
     def eta(self) -> Tuple[str, str]:
         if self.start_ts is None:
             return "--:--", "--:--"
-        fraction = sum(self._file_progress) / 100.0 / self.total
+        fraction = self._progress_sum / 100.0 / self.total
         return estimate_eta(self.start_ts, fraction) if fraction > 0 else ("--:--", "--:--")
 
 

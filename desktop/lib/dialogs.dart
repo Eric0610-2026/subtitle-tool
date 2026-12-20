@@ -556,7 +556,7 @@ class _ModelsDialogState extends State<ModelsDialog> {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: state,
+    listenable: Listenable.merge([state, state.modelUpdates]),
     builder: (context, _) => DialogFrame(
       title: '本地模型管理',
       width: 590,
@@ -639,13 +639,12 @@ class _EditorDialogState extends State<EditorDialog> {
     int? size,
   }) async {
     try {
-      final result = object(
-        await state.call('analyze', [
-          text,
-          shift == null ? _fallback : [],
-          widget.source.paired,
-          shift,
-        ]),
+      final result = await state.analyze(
+        text,
+        fields: [if (rebuild) 'blocks', if (check) 'issues'],
+        fallback: check && shift == null ? _fallback : const [],
+        paired: widget.source.paired,
+        offset: shift,
       );
       if (!mounted) return;
       final pageSize = size ?? _size;
@@ -681,9 +680,14 @@ class _EditorDialogState extends State<EditorDialog> {
     }
   }
 
+  void _storePage() {
+    if (_pages.isEmpty) return;
+    _pages[_page] = _editor.text;
+  }
+
   String _all() {
     if (_pages.isEmpty) return widget.source.text;
-    _pages[_page] = _editor.text;
+    _storePage();
     return _pages.where((page) => page.trim().isNotEmpty).join('\n\n');
   }
 
@@ -699,7 +703,7 @@ class _EditorDialogState extends State<EditorDialog> {
   }
 
   void _go(int page) {
-    _all();
+    _storePage();
     final bounded = page.clamp(0, math.max(0, _pages.length - 1)).toInt();
     setState(() {
       _pageDirection = bounded.compareTo(_page);
@@ -715,7 +719,7 @@ class _EditorDialogState extends State<EditorDialog> {
   void _findNext() {
     final query = _find.text.toLowerCase();
     if (query.isEmpty || _pages.isEmpty) return;
-    _all();
+    _storePage();
     final first = _editor.selection.isValid ? _editor.selection.end : 0;
     for (var step = 0; step <= _pages.length; step++) {
       final page = (_page + step) % _pages.length;
@@ -731,9 +735,8 @@ class _EditorDialogState extends State<EditorDialog> {
   void _jumpIssue(dynamic raw) {
     final row = array(raw).first as int;
     _go(row ~/ _size);
-    final blocks = PreviewData._timing.allMatches(_editor.text).toList();
-    final index = row % _size;
-    if (index < blocks.length) _select(blocks[index].start, blocks[index].end);
+    final match = PreviewData._timing.allMatches(_editor.text).elementAtOrNull(row % _size);
+    if (match != null) _select(match.start, match.end);
   }
 
   Future<void> _apply(bool save) => state.run(() async {
@@ -1116,9 +1119,7 @@ class _RecordsDialogState extends State<RecordsDialog> {
   int _page = 0, _direction = 1;
   bool _working = false;
   String? _error;
-  List<dynamic> get entries => widget.cache
-      ? array(_data)
-      : array(object(_data)[_group]).map((path) => [path, path]).toList();
+  List<dynamic> get entries => widget.cache ? array(_data) : array(object(_data)[_group]);
 
   @override
   void initState() {
@@ -1165,7 +1166,7 @@ class _RecordsDialogState extends State<RecordsDialog> {
   Widget build(BuildContext context) {
     final all = entries;
     final pages = math.max(1, (all.length / 50).ceil());
-    final visible = all.skip(_page * 50).take(50).toList();
+    final visible = all.skip(_page * 50).take(50);
     return ListenableBuilder(
       listenable: state,
       builder: (context, _) => DialogFrame(
@@ -1175,20 +1176,61 @@ class _RecordsDialogState extends State<RecordsDialog> {
           child: Column(
             children: [
               if (!widget.cache)
-                SegmentedButton<String>(
-                  segments: const [
-                    ButtonSegment(value: 'done', label: Text('已完成')),
-                    ButtonSegment(value: 'ignored', label: Text('已忽略')),
+                Stack(
+                  children: [
+                    Positioned.fill(
+                      child: TweenAnimationBuilder<double>(
+                        tween: Tween(end: _group == 'done' ? 0.0 : 1.0),
+                        duration: _Motion.duration(
+                          context,
+                          const Duration(milliseconds: 300),
+                        ),
+                        curve: Curves.easeOutBack,
+                        builder: (context, position, child) {
+                          final stretch = math.sin(math.pi * position.clamp(0.0, 1.0));
+                          return Align(
+                            alignment: Alignment(position * 2 - 1, 0),
+                            child: Transform.scale(scaleX: 1 + .08 * stretch, child: child),
+                          );
+                        },
+                        child: FractionallySizedBox(
+                          widthFactor: .5,
+                          heightFactor: 1,
+                          child: Padding(
+                            padding: const EdgeInsets.all(1),
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .secondaryContainer,
+                                borderRadius: BorderRadius.circular(100),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    SegmentedButton<String>(
+                      style: const ButtonStyle(
+                        backgroundColor: WidgetStatePropertyAll(
+                          Colors.transparent,
+                        ),
+                      ),
+                      segments: const [
+                        ButtonSegment(value: 'done', label: Text('已完成')),
+                        ButtonSegment(value: 'ignored', label: Text('已忽略')),
+                      ],
+                      selected: {_group},
+                      onSelectionChanged: _working
+                          ? null
+                          : (value) => setState(() {
+                              _group = value.first;
+                              _direction = _group == 'ignored' ? 1 : -1;
+                              _page = 0;
+                              _selected.clear();
+                            }),
+                    ),
                   ],
-                  selected: {_group},
-                  onSelectionChanged: _working
-                      ? null
-                      : (value) => setState(() {
-                          _group = value.first;
-                          _direction = _group == 'ignored' ? 1 : -1;
-                          _page = 0;
-                          _selected.clear();
-                        }),
                 ),
               SizedBox(
                 height: 4,
@@ -1212,9 +1254,9 @@ class _RecordsDialogState extends State<RecordsDialog> {
                             key: ValueKey((_group, _page)),
                             itemCount: visible.length,
                             itemBuilder: (_, index) {
-                              final record = array(visible[index]);
-                              final key = record.first.toString();
-                              final value = record.last.toString();
+                              final item = visible.elementAt(index);
+                              final key = (widget.cache ? array(item).first : item).toString();
+                              final value = widget.cache ? array(item).last.toString() : key;
                               return CheckboxListTile(
                                 dense: true,
                                 controlAffinity: ListTileControlAffinity.leading,

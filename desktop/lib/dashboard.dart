@@ -41,11 +41,33 @@ Future<bool> ask(BuildContext context, String title, [String? detail]) async =>
     ) ??
     false;
 
-Future<T?> showMotionDialog<T>(BuildContext context, Widget dialog, {bool liveTheme = false}) {
+Future<T?> showMotionDialog<T>(
+  BuildContext context,
+  Widget dialog, {
+  bool liveTheme = false,
+  BuildContext? source,
+}) {
   final theme = Theme.of(context);
-  return Navigator.of(context, rootNavigator: true).push<T>(
+  final navigator = Navigator.of(context, rootNavigator: true);
+  Offset? origin;
+  final sourceBox = source?.findRenderObject();
+  final overlayBox = navigator.overlay?.context.findRenderObject();
+  if (sourceBox is RenderBox &&
+      sourceBox.attached &&
+      sourceBox.hasSize &&
+      overlayBox is RenderBox &&
+      overlayBox.attached &&
+      overlayBox.hasSize) {
+    origin = sourceBox.localToGlobal(
+      sourceBox.size.center(Offset.zero),
+      ancestor: overlayBox,
+    );
+  }
+  return navigator.push<T>(
     _MotionDialogRoute<T>(
-      pageBuilder: (context, _, _) => liveTheme ? dialog : Theme(data: theme, child: dialog),
+      origin: origin,
+      pageBuilder: (context, _, _) =>
+          liveTheme ? dialog : Theme(data: theme, child: dialog),
       barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
       barrierColor: theme.colorScheme.scrim.withValues(alpha: .43),
       transitionDuration: _Motion.duration(context, _Motion.surface),
@@ -55,11 +77,14 @@ Future<T?> showMotionDialog<T>(BuildContext context, Widget dialog, {bool liveTh
 
 class _MotionDialogRoute<T> extends RawDialogRoute<T> {
   _MotionDialogRoute({
+    required this.origin,
     required super.pageBuilder,
     required super.barrierLabel,
     required super.barrierColor,
     required super.transitionDuration,
   }) : super(barrierDismissible: false);
+
+  final Offset? origin;
 
   @override
   Duration get reverseTransitionDuration =>
@@ -75,15 +100,21 @@ class _MotionDialogRoute<T> extends RawDialogRoute<T> {
     Animation<double> secondaryAnimation,
     Widget child,
   ) {
-    final motion = _Motion.enabled(context) ? animation : kAlwaysCompleteAnimation;
-    final progress = motion.drive(CurveTween(curve: _Motion.standard));
+    if (!_Motion.enabled(context)) return child;
+    final size = MediaQuery.sizeOf(context);
+    final anchor = origin;
+    // Scale around the triggering control. One transform handles scale and travel.
+    final alignment = anchor == null || size.isEmpty
+        ? const Alignment(0, .55)
+        : Alignment(2 * anchor.dx / size.width - 1, 2 * anchor.dy / size.height - 1);
     return FadeTransition(
-      opacity: motion.drive(CurveTween(curve: const Interval(0, .84, curve: _Motion.standard))),
-      child: AnimatedBuilder(
-        animation: progress,
-        child: ScaleTransition(scale: Tween(begin: .985, end: 1.0).animate(progress), child: child),
-        builder: (_, child) =>
-            Transform.translate(offset: Offset(0, 8 * (1 - progress.value)), child: child),
+      opacity: animation.drive(CurveTween(curve: const Interval(0, .82, curve: _Motion.standard))),
+      child: ScaleTransition(
+        alignment: alignment,
+        scale: animation
+            .drive(CurveTween(curve: _Motion.standard))
+            .drive(Tween(begin: anchor == null ? .975 : .92, end: 1.0)),
+        child: child,
       ),
     );
   }
@@ -95,12 +126,14 @@ class PressButton extends StatefulWidget {
     super.key,
     this.action,
     this.icon,
+    this.pauseIcon,
     this.filled = false,
     this.quiet = false,
   });
   final String label;
   final VoidCallback? action;
   final IconData? icon;
+  final bool? pauseIcon;
   final bool filled, quiet;
 
   @override
@@ -108,29 +141,76 @@ class PressButton extends StatefulWidget {
 }
 
 class _PressButtonState extends State<PressButton> {
-  bool pressed = false;
+  final _pressed = ValueNotifier(false);
+
+  @override
+  void didUpdateWidget(PressButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.action == null) _pressed.value = false;
+  }
+
+  @override
+  void dispose() {
+    _pressed.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
-    final label = widget.icon == null
+    final motion = _Motion.enabled(context);
+    final pause = widget.pauseIcon;
+    final label = widget.icon == null && pause == null
         ? Text(widget.label)
         : Row(
             mainAxisSize: MainAxisSize.min,
-            children: [Icon(widget.icon, size: 16), const SizedBox(width: 7), Text(widget.label)],
+            children: [
+              if (pause != null)
+                TweenAnimationBuilder<double>(
+                  tween: Tween(end: pause ? 1 : 0),
+                  duration: motion ? _Motion.content : Duration.zero,
+                  curve: _Motion.standard,
+                  builder: (_, value, _) => AnimatedIcon(
+                    icon: AnimatedIcons.play_pause,
+                    progress: AlwaysStoppedAnimation(motion ? value : (pause ? 1 : 0)),
+                    size: 16,
+                  ),
+                )
+              else
+                Icon(widget.icon, size: 16),
+              const SizedBox(width: 7),
+              Text(widget.label),
+            ],
+          );
+    // Keep the same button, padding and icon state when switching between pause and play.
+    final button = widget.filled
+        ? FilledButton(onPressed: widget.action, child: label)
+        : widget.quiet && pause == null
+        ? TextButton(onPressed: widget.action, child: label)
+        : FilledButton.tonal(
+            onPressed: widget.action,
+            style: widget.quiet
+                ? FilledButton.styleFrom(
+                    backgroundColor: Colors.transparent,
+                    disabledBackgroundColor: Colors.transparent,
+                    foregroundColor: Theme.of(context).colorScheme.primary,
+                    elevation: 0,
+                  )
+                : null,
+            child: label,
           );
     return Listener(
-      onPointerDown: widget.action == null ? null : (_) => setState(() => pressed = true),
-      onPointerUp: (_) => setState(() => pressed = false),
-      onPointerCancel: (_) => setState(() => pressed = false),
-      child: AnimatedScale(
-        duration: _Motion.duration(context, _Motion.feedback),
-        curve: _Motion.settle,
-        scale: pressed && widget.action != null && _Motion.enabled(context) ? .98 : 1,
-        child: widget.filled
-            ? FilledButton(onPressed: widget.action, child: label)
-            : widget.quiet
-            ? TextButton(onPressed: widget.action, child: label)
-            : FilledButton.tonal(onPressed: widget.action, child: label),
+      onPointerDown: widget.action == null || !motion ? null : (_) => _pressed.value = true,
+      onPointerUp: (_) => _pressed.value = false,
+      onPointerCancel: (_) => _pressed.value = false,
+      child: ValueListenableBuilder(
+        valueListenable: _pressed,
+        child: button,
+        builder: (_, pressed, child) => AnimatedScale(
+          duration: motion ? _Motion.feedback : Duration.zero,
+          curve: pressed ? Curves.easeOut : Curves.easeOutBack,
+          scale: pressed && motion ? .98 : 1,
+          child: child,
+        ),
       ),
     );
   }
@@ -325,15 +405,15 @@ class Panel extends StatelessWidget {
                 ),
                 if (hint case final label? when label.isNotEmpty) ...[
                   const SizedBox(width: 7),
-                  Flexible(
+                  Expanded(
                     child: Text(
                       label,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.labelSmall,
                     ),
                   ),
-                ],
-                const Spacer(),
+                ] else
+                  const Spacer(),
                 ...actions,
               ],
             ),
@@ -365,12 +445,15 @@ class _DashboardState extends State<Dashboard> {
   final _previewScroll = ScrollController();
   final _logScroll = ScrollController();
   Json? _latestLog;
-  Set<String> _queuePaths = {};
-  bool _queueHover = false, _previewHover = false;
+  final _queueHover = ValueNotifier(false);
+  final _previewHover = ValueNotifier(false);
   String _lastPreviewFile = '';
+  final _previewLines = <int, _SubtitleRow>{};
 
   @override
   void dispose() {
+    _queueHover.dispose();
+    _previewHover.dispose();
     _previewScroll.dispose();
     _logScroll.dispose();
     super.dispose();
@@ -473,14 +556,21 @@ class _DashboardState extends State<Dashboard> {
                   ),
                   const Text('AI 翻译'),
                   const SizedBox(width: 16),
-                  PressButton(
-                    '更多设置',
-                    icon: Icons.settings_outlined,
-                    action: state.idle
-                        ? () => unawaited(
-                            showMotionDialog(context, SettingsDialog(state: state), liveTheme: true),
-                          )
-                        : null,
+                  Builder(
+                    builder: (source) => PressButton(
+                      '更多设置',
+                      icon: Icons.settings_outlined,
+                      action: state.idle
+                          ? () => unawaited(
+                              showMotionDialog(
+                                context,
+                                SettingsDialog(state: state),
+                                liveTheme: true,
+                                source: source,
+                              ),
+                            )
+                          : null,
+                    ),
                   ),
                 ],
               ),
@@ -521,7 +611,7 @@ class _DashboardState extends State<Dashboard> {
                       flex: 3,
                       child: Row(
                         children: [
-                          _panel(state.queue, _queuePanel),
+                          _panel(state.queue, () => _queue(state.queue)),
                           const SizedBox(width: 12),
                           _panel(state.previewUpdates, _preview),
                         ],
@@ -554,16 +644,14 @@ class _DashboardState extends State<Dashboard> {
                       filled: true,
                       action: state.idle && state.queue.hasJobs.value
                           ? _run(() async {
-                              await state.call('start_processing', [state.translate, false]);
+                              await state.call('start_processing', [state.translate, false, state.queue.unchecked]);
                             })
                           : null,
                     ),
                     const SizedBox(width: 6),
                     PressButton(
                       state.hold == 'running' ? '暂停' : '继续',
-                      icon: state.hold == 'running'
-                          ? Icons.pause_rounded
-                          : Icons.play_arrow_rounded,
+                      pauseIcon: state.hold == 'running',
                       quiet: state.hold == 'running',
                       action: state.canPause
                           ? _run(() async {
@@ -581,15 +669,25 @@ class _DashboardState extends State<Dashboard> {
                       quiet: true,
                       action: state.idle && state.queue.hasJobs.value
                           ? _run(() async {
-                              await state.call('start_processing', [state.translate, true]);
+                              await state.call('start_processing', [state.translate, true, state.queue.unchecked]);
                             })
                           : null,
                     ),
                     const Spacer(),
-                    PressButton(
-                      '本地模型管理',
-                      quiet: true,
-                      action: state.ready ? () => _dialog(ModelsDialog(state: state)) : null,
+                    Builder(
+                      builder: (source) => PressButton(
+                        '本地模型管理',
+                        quiet: true,
+                        action: state.ready
+                            ? () => unawaited(
+                                showMotionDialog(
+                                  context,
+                                  ModelsDialog(state: state),
+                                  source: source,
+                                ),
+                              )
+                            : null,
+                      ),
                     ),
                     PressButton(
                       '嵌入字幕',
@@ -621,47 +719,20 @@ class _DashboardState extends State<Dashboard> {
     ),
   );
 
-  Widget _queuePanel() {
-    final paths = state.queue.paths;
-    final entering = identical(paths, _queuePaths) ? <String>{} : paths.difference(_queuePaths);
-    _queuePaths = paths;
-    if (entering.isNotEmpty) {
-      // A lazy row built on a later scroll should appear directly.
-      WidgetsBinding.instance.addPostFrameCallback((_) => entering.clear());
-    }
-    return _queue(state.queue, entering);
-  }
-
   Future<void> _stop() async {
     if (await ask(context, '停止当前任务？', '已写入的检查点会保留。')) await state.call('stop');
   }
 
   Widget _drop(bool queue, Widget child) {
     final scheme = Theme.of(context).colorScheme;
-    final hovered = queue ? _queueHover : _previewHover;
+    final hover = queue ? _queueHover : _previewHover;
     return DropTarget(
       onDragEntered: (_) {
-        if (state.ready)
-          setState(() {
-            if (queue)
-              _queueHover = true;
-            else
-              _previewHover = true;
-          });
+        if (state.ready) hover.value = true;
       },
-      onDragExited: (_) => setState(() {
-        if (queue)
-          _queueHover = false;
-        else
-          _previewHover = false;
-      }),
+      onDragExited: (_) => hover.value = false,
       onDragDone: (details) {
-        setState(() {
-          if (queue)
-            _queueHover = false;
-          else
-            _previewHover = false;
-        });
+        hover.value = false;
         if (!state.ready) return;
         final paths = details.files.map((file) => file.path).toList();
         if (queue) {
@@ -671,20 +742,24 @@ class _DashboardState extends State<Dashboard> {
           if (path != null) unawaited(state.run(() => state.openPreview(path)));
         }
       },
-      child: AnimatedContainer(
-        duration: _Motion.duration(context, _Motion.feedback),
-        curve: _Motion.standard,
-        foregroundDecoration: BoxDecoration(
-          color: scheme.primary.withValues(alpha: hovered ? .06 : 0),
-          border: Border.all(width: 2, color: scheme.primary.withValues(alpha: hovered ? .85 : 0)),
-          borderRadius: BorderRadius.circular(19),
-        ),
+      child: ValueListenableBuilder(
+        valueListenable: hover,
         child: child,
+        builder: (context, hovered, child) => AnimatedContainer(
+          duration: _Motion.duration(context, _Motion.feedback),
+          curve: _Motion.standard,
+          foregroundDecoration: BoxDecoration(
+            color: scheme.primary.withValues(alpha: hovered ? .06 : 0),
+            border: Border.all(width: 2, color: scheme.primary.withValues(alpha: hovered ? .85 : 0)),
+            borderRadius: BorderRadius.circular(19),
+          ),
+          child: child,
+        ),
       ),
     );
   }
 
-  Widget _queue(_JobQueue queue, Set<String> entering) => _drop(
+  Widget _queue(_JobQueue queue) => _drop(
     true,
     Panel(
       title: '待处理文件',
@@ -701,156 +776,82 @@ class _DashboardState extends State<Dashboard> {
           action: state.ready ? _run(() => _directory(browse: true)) : null,
         ),
       ],
-      body: queue.jobs.isEmpty
-          ? const _Empty(
-              icon: Icons.upload_file_rounded,
-              title: '拖入视频、音频或文件夹',
-              detail: '拖动列表右侧手柄可调整顺序',
-            )
-          : ReorderableListView.builder(
-              scrollController: state.queueScroll,
-              buildDefaultDragHandles: false,
-              itemCount: queue.jobs.length,
-              proxyDecorator: (child, _, animation) {
-                final colors = Theme.of(context).colorScheme;
-                final lift = _Motion.enabled(context)
-                    ? animation.drive(CurveTween(curve: _Motion.settle))
-                    : kAlwaysCompleteAnimation;
-                return AnimatedBuilder(
-                  animation: lift,
-                  child: child,
-                  builder: (_, child) => Material(
-                    elevation: 4 * lift.value,
-                    color: colors.surfaceContainerHigh,
-                    shadowColor: colors.shadow.withValues(alpha: .25),
-                    borderRadius: BorderRadius.circular(12),
-                    clipBehavior: Clip.antiAlias,
-                    child: child,
-                  ),
-                );
-              },
-              onReorderItem: (oldIndex, newIndex) {
-                if (!state.ready) return;
-                final order = queue.jobs.map((job) => job['path'] as String).toList();
-                final item = order.removeAt(oldIndex);
-                order.insert(newIndex, item);
-                unawaited(
-                  state.run(() async {
-                    await state.call('change_queue', ['reorder', order]);
-                  }),
-                );
-              },
-              itemBuilder: (context, index) {
-                final job = queue.jobs[index];
-                final path = job['path'] as String;
-                final ignored = job['ignored'] == true;
-                final active = job['active'] == true;
-                return _MotionReveal(
-                  key: ValueKey(path),
-                  onMount: entering.contains(path),
-                  offset: const Offset(0, 4),
-                  initialOpacity: .74,
-                  child: ListTile(
-                    dense: true,
-                    selected: queue.selected.contains(path),
-                    selectedTileColor: Theme.of(context).colorScheme.secondaryContainer,
-                    leading: Checkbox(
-                      value: queue.selected.contains(path),
-                      onChanged: state.ready
-                          ? (value) => queue.setSelected(path, value!)
-                          : null,
-                    ),
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 7),
-                    title: Tooltip(
-                      message: path,
-                      child: Text(
-                        job['name'].toString(),
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(decoration: ignored ? TextDecoration.lineThrough : null),
-                      ),
-                    ),
-                    subtitle: Text(
-                      active
-                          ? '处理中'
-                          : ignored
-                          ? '已忽略'
-                          : "${job['audio'] == true ? '音频' : '视频'} · ${job['size']}",
-                    ),
-                    trailing: ReorderableDragStartListener(
-                      index: index,
-                      enabled: state.ready,
-                      child: const Padding(
-                        padding: EdgeInsets.all(7),
-                        child: Icon(Icons.drag_handle, size: 18),
-                      ),
-                    ),
-                    onTap: !state.ready
-                        ? null
-                        : () {
-                            queue.selectOnly(path);
-                            if (state.idle)
-                              unawaited(state.run(() => state.openPreview(path, media: true)));
-                          },
-                  ),
-                );
-              },
+      body: _QueueList(state: state),
+      footer: ListenableBuilder(
+        listenable: queue.selectionUpdates,
+        builder: (_, _) => Row(
+          children: [
+            PressButton(
+              queue.selected.length == queue.jobs.length && queue.jobs.isNotEmpty ? '取消全选' : '全选',
+              quiet: true,
+              action: state.ready && queue.jobs.isNotEmpty ? queue.toggleAll : null,
             ),
-      footer: Row(
-        children: [
-          PressButton(
-            '全选',
-            quiet: true,
-            action: state.ready && queue.jobs.isNotEmpty ? queue.toggleAll : null,
-          ),
-          PressButton(
-            '切换忽略',
-            quiet: true,
-            action: state.ready && queue.canChangeSelection
-                ? _run(() async {
-                    await state.call('change_queue', ['ignore', queue.selected.toList()]);
-                  })
-                : null,
-          ),
-          PressButton(
-            '移除',
-            quiet: true,
-            action: state.ready && queue.canChangeSelection
-                ? _run(() async {
-                    await state.call('change_queue', ['remove', queue.selected.toList()]);
-                  })
-                : null,
-          ),
-          PressButton(
-            '清空',
-            quiet: true,
-            action: state.ready && queue.hasInactive
-                ? _run(() async {
-                    if (await ask(context, '清空待处理队列？', '正在处理的文件会保留在队列中。')) {
-                      await state.call('change_queue', [
-                        'remove',
-                        queue.jobs.map((job) => job['path']).toList(),
-                      ]);
-                    }
-                  })
-                : null,
-          ),
-          const Spacer(),
-          if (queue.selected.isNotEmpty) Text('选中 ${queue.selected.length} 项'),
-        ],
+            PressButton(
+              '切换忽略',
+              quiet: true,
+              action: state.ready && queue.canChangeSelection
+                  ? _run(() async {
+                      await state.call('change_queue', ['ignore', queue.selected.toList()]);
+                    })
+                  : null,
+            ),
+            PressButton(
+              '移除',
+              quiet: true,
+              action: state.ready && queue.canChangeSelection
+                  ? _run(() async {
+                      await state.call('change_queue', ['remove', queue.selected.toList()]);
+                    })
+                  : null,
+            ),
+            PressButton(
+              '清空',
+              quiet: true,
+              action: state.ready && queue.hasInactive
+                  ? _run(() async {
+                      if (await ask(context, '清空待处理队列？', '正在处理的文件会保留在队列中。')) {
+                        await state.call('change_queue', [
+                          'remove',
+                          queue.jobs.map((job) => job['path']).toList(),
+                        ]);
+                      }
+                    })
+                  : null,
+            ),
+            const Spacer(),
+            if (queue.selected.isNotEmpty) Text('选中 ${queue.selected.length} 项'),
+          ],
+        ),
       ),
     ),
+  );
+
+  Widget _previewLine(int index, _PreviewRow row, bool paired) {
+    // Reuse unchanged selectable cells across live snapshots (at most 100 cues).
+    final cached = _previewLines[index];
+    if (cached != null && cached.row == row && cached.paired == paired) return cached;
+    return _previewLines[index] = _SubtitleRow(row, paired);
+  }
+
+  static Widget _previewTransition(Widget child, Animation<double> animation) => FadeTransition(
+    opacity: animation,
+    child: child.key == const ValueKey(false)
+        ? ScaleTransition(scale: Tween(begin: .97, end: 1.0).animate(animation), child: child)
+        : child,
   );
 
   Widget _preview() {
     final preview = state.preview;
     if (_lastPreviewFile != preview.file) {
       _lastPreviewFile = preview.file;
+      _previewLines.clear();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _previewScroll.hasClients) _previewScroll.jumpTo(0);
       });
     }
     final rows = preview.rows;
-    final canEdit = state.idle && preview.text.trim().isNotEmpty;
+    if (rows.isEmpty) _previewLines.clear();
+    final canEdit = state.idle && rows.isNotEmpty;
     final filename = preview.path ?? preview.file;
     return _drop(
       false,
@@ -862,42 +863,93 @@ class _DashboardState extends State<Dashboard> {
             ? '前 100 段'
             : '${rows.length} 段',
         actions: [
-          PressButton('打开 SRT', quiet: true, action: state.idle ? _pickSrt : null),
           PressButton(
-            '分页编辑',
+            '打开 SRT',
             quiet: true,
-            action: canEdit ? () => _dialog(EditorDialog(state: state, source: preview)) : null,
+            action: state.idle ? _pickSrt : null,
           ),
-          PressButton(
-            '字幕质检',
-            quiet: true,
-            action: canEdit
-                ? () => _dialog(EditorDialog(state: state, source: preview, checkOnOpen: true))
-                : null,
+          Builder(
+            builder: (source) => PressButton(
+              '分页编辑',
+              quiet: true,
+              action: canEdit
+                  ? () => unawaited(
+                      showMotionDialog(
+                        context,
+                        EditorDialog(state: state, source: preview),
+                        source: source,
+                      ),
+                    )
+                  : null,
+            ),
+          ),
+          Builder(
+            builder: (source) => PressButton(
+              '字幕质检',
+              quiet: true,
+              action: canEdit
+                  ? () => unawaited(
+                      showMotionDialog(
+                        context,
+                        EditorDialog(
+                          state: state,
+                          source: preview,
+                          checkOnOpen: true,
+                        ),
+                        source: source,
+                      ),
+                    )
+                  : null,
+            ),
           ),
         ],
         body: ClipRect(
-          child: _MotionReveal(
-            trigger: (state.previewMotion, rows.isEmpty),
+          child: AnimatedSwitcher(
+            duration: _Motion.duration(context, _Motion.content),
+            reverseDuration: _Motion.duration(context, _Motion.feedback),
+            switchInCurve: const Interval(.15, 1, curve: _Motion.settle),
+            switchOutCurve: Curves.easeInCubic,
+            layoutBuilder: (current, outgoing) => Stack(
+              fit: StackFit.expand,
+              children: [
+                for (final child in outgoing)
+                  ExcludeSemantics(
+                    child: ExcludeFocus(child: IgnorePointer(child: child)),
+                  ),
+                ?current,
+              ],
+            ),
+            transitionBuilder: _previewTransition,
             child: rows.isEmpty
-                ? _Empty(
+                ? const _Empty(
+                    key: ValueKey(false),
                     icon: Icons.subtitles_outlined,
                     title: '暂无字幕',
                     detail: '选中队列文件，或打开、拖入 SRT 字幕',
                   )
-                : Column(
-                    children: [
-                      _subtitleRow(('#', '起止时间', '原文', '译文'), preview.paired, header: true),
-                      const Divider(height: 1),
-                      Expanded(
-                        child: ListView.separated(
-                          controller: _previewScroll,
-                          itemCount: rows.length,
-                          separatorBuilder: (_, _) => const Divider(height: 1),
-                          itemBuilder: (_, index) => _subtitleRow(rows[index], preview.paired),
+                : _MotionReveal(
+                    key: const ValueKey(true),
+                    trigger: state.previewMotion,
+                    child: Column(
+                      children: [
+                        _SubtitleRow(
+                          ('#', '起止时间', '原文', '译文'),
+                          preview.paired,
+                          header: true,
                         ),
-                      ),
-                    ],
+                        const Divider(height: 1),
+                        Expanded(
+                          child: ListView.separated(
+                            controller: _previewScroll,
+                            itemCount: rows.length,
+                            separatorBuilder: (_, _) =>
+                                const Divider(height: 1),
+                            itemBuilder: (_, index) =>
+                                _previewLine(index, rows[index], preview.paired),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
           ),
         ),
@@ -917,8 +969,10 @@ class _DashboardState extends State<Dashboard> {
                       final version = state.previewVersion;
                       final offset = await readOffset(context);
                       if (offset == null) return;
-                      final result = object(
-                        await state.call('analyze', [preview.text, [], preview.paired, offset]),
+                      final result = await state.analyze(
+                        preview.text,
+                        fields: const ['text'],
+                        offset: offset,
                       );
                       if (!mounted || state.preview != preview || version != state.previewVersion) return;
                       state.setPreview(
@@ -954,27 +1008,6 @@ class _DashboardState extends State<Dashboard> {
             ),
           ],
         ),
-      ),
-    );
-  }
-
-  Widget _subtitleRow((String, String, String, String) row, bool paired, {bool header = false}) {
-    final style = header
-        ? Theme.of(context).textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w700)
-        : Theme.of(context).textTheme.bodySmall;
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(width: 30, child: Text(row.$1, style: style)),
-          SizedBox(width: 89, child: Text(row.$2, style: style)),
-          Expanded(child: SelectableText(row.$3, style: style)),
-          if (paired) ...[
-            const SizedBox(width: 9),
-            Expanded(child: SelectableText(row.$4, style: style)),
-          ],
-        ],
       ),
     );
   }
@@ -1033,19 +1066,19 @@ class _DashboardState extends State<Dashboard> {
   Widget _meter(String label, int pct, String detail, {required bool animate}) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
-      Row(children: [Text(label), const Spacer(), Text('$pct%')]),
+      Row(
+        children: [
+          Text(label),
+          const Spacer(),
+          Text('$pct%', style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()])),
+        ],
+      ),
       const SizedBox(height: 6),
       RepaintBoundary(
-        child: TweenAnimationBuilder<double>(
-          tween: Tween(end: pct / 100),
-          duration: animate ? _Motion.duration(context, _Motion.content) : Duration.zero,
-          curve: _Motion.settle,
-          builder: (_, value, _) => LinearProgressIndicator(
-            value: animate && _Motion.enabled(context) ? value : pct / 100,
-            semanticsValue: '$pct%',
-            minHeight: 6,
-            borderRadius: BorderRadius.circular(5),
-          ),
+        child: _ProgressBar(
+          key: ValueKey(label),
+          percent: pct,
+          animate: animate && state.hold != 'paused',
         ),
       ),
       const SizedBox(height: 4),
@@ -1089,7 +1122,7 @@ class _DashboardState extends State<Dashboard> {
         padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
         itemCount: state.logs.length,
         itemBuilder: (context, index) {
-          final entry = state.logs[index];
+          final entry = state.logs.elementAt(index);
           final warning = entry['level'] != 'INFO';
           final style = Theme.of(context).textTheme.bodySmall
               ?.copyWith(color: warning ? Theme.of(context).colorScheme.error : null);
@@ -1106,8 +1139,89 @@ class _DashboardState extends State<Dashboard> {
   }
 }
 
+class _SubtitleRow extends StatelessWidget {
+  const _SubtitleRow(this.row, this.paired, {this.header = false});
+  final _PreviewRow row;
+  final bool paired, header;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = header
+        ? Theme.of(context).textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w700)
+        : Theme.of(context).textTheme.bodySmall;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(width: 30, child: Text(row.$1, style: style)),
+          SizedBox(width: 89, child: Text(row.$2, style: style)),
+          Expanded(child: SelectableText(row.$3, style: style)),
+          if (paired) ...[
+            const SizedBox(width: 9),
+            Expanded(child: SelectableText(row.$4, style: style)),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _ProgressBar extends StatefulWidget {
+  const _ProgressBar({super.key, required this.percent, required this.animate});
+  final int percent;
+  final bool animate;
+
+  @override
+  State<_ProgressBar> createState() => _ProgressBarState();
+}
+
+class _ProgressBarState extends State<_ProgressBar> with SingleTickerProviderStateMixin {
+  late final _value = AnimationController(vsync: this, value: widget.percent / 100);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_Motion.enabled(context)) _value.value = widget.percent / 100;
+  }
+
+  @override
+  void didUpdateWidget(_ProgressBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Compare rendered snapshots too: multiple backend events can share one frame.
+    final target = widget.percent / 100;
+    if (!widget.animate || !_Motion.enabled(context) || widget.percent < oldWidget.percent) {
+      _value.value = target;
+    } else if (widget.percent != oldWidget.percent) {
+      _value.animateTo(target, duration: _Motion.progress, curve: Curves.easeOutCubic);
+    }
+  }
+
+  @override
+  void dispose() {
+    _value.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: _value,
+    builder: (_, _) => LinearProgressIndicator(
+      value: _value.value,
+      semanticsValue: '${widget.percent}%',
+      minHeight: 6,
+      borderRadius: BorderRadius.circular(5),
+    ),
+  );
+}
+
 class _Empty extends StatelessWidget {
-  const _Empty({required this.icon, required this.title, required this.detail});
+  const _Empty({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.detail,
+  });
   final IconData icon;
   final String title, detail;
 
@@ -1133,19 +1247,34 @@ class _GpuMonitor extends StatefulWidget {
   State<_GpuMonitor> createState() => _GpuMonitorState();
 }
 
-class _GpuMonitorState extends State<_GpuMonitor> {
+class _GpuMonitorState extends State<_GpuMonitor> with WidgetsBindingObserver {
   Timer? _timer;
   Process? _process;
+  bool _hidden = false;
+  bool _sampling = false;
   String _label = 'GPU 检测中';
   String _detail = '正在读取 NVIDIA GPU 状态';
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _hidden = WidgetsBinding.instance.lifecycleState == AppLifecycleState.hidden;
     unawaited(_sample());
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final hidden = state == AppLifecycleState.hidden || state == AppLifecycleState.paused;
+    if (_hidden == hidden) return;
+    _hidden = hidden;
+    _timer?.cancel();
+    if (!hidden) unawaited(_sample());
+  }
+
   Future<void> _sample() async {
+    if (_hidden || _sampling) return;
+    _sampling = true;
     var available = false;
     var label = 'GPU 暂不可用';
     var detail = '未检测到可用的 NVIDIA GPU 或 nvidia-smi';
@@ -1189,17 +1318,21 @@ class _GpuMonitorState extends State<_GpuMonitor> {
       // 监控不可用不影响字幕任务。
     } finally {
       _process = null;
+      _sampling = false;
     }
-    if (!mounted) return;
-    setState(() {
-      _label = label;
-      _detail = detail;
-    });
+    if (!mounted || _hidden) return;
+    if (_label != label || _detail != detail) {
+      setState(() {
+        _label = label;
+        _detail = detail;
+      });
+    }
     _timer = Timer(Duration(seconds: available ? 3 : 30), _sample);
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
     _process?.kill();
     super.dispose();

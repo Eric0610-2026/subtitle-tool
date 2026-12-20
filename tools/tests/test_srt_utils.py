@@ -4,10 +4,10 @@
 import unittest
 import tempfile
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from subtitle_app.srt_utils import (
-    seconds_to_srt_time, srt_time_to_seconds, fmt_duration,
+    seconds_to_srt_time, srt_time_to_seconds, fmt_duration, OverallProgress,
     SubtitleBlock, parse_srt, parse_srt_text, write_srt, split_sentences,
     sentence_cache_key, to_simplified, has_chinese, safe_stem,
     load_json, save_json, fmt_file_size, find_existing_subtitle,
@@ -18,6 +18,25 @@ from subtitle_app.srt_utils import (
 
 
 class TestTimeUtils(unittest.TestCase):
+    def test_progress_replaces_previous_stage_and_uses_same_fraction_for_eta(self):
+        progress = OverallProgress(2, transcribe_weight=80)
+        self.assertEqual(progress.eta(), ("--:--", "--:--"))
+        progress.start_ts = 100.0
+        progress.set_file_translation_only(2)
+        with patch("subtitle_app.srt_utils.estimate_eta", return_value=("1:00", "12:00")) as eta:
+            for idx, pct, stage, total in [
+                (1, 50, "转写中", 20), (1, 100, "转写完成", 40),
+                (2, 0, "读取字幕", 40), (1, 50, "翻译", 45),
+                (1, 50, "翻译", 45), (1, 0, "翻译", 40), (2, 60, "翻译", 70),
+            ]:
+                self.assertAlmostEqual(progress.tick(idx, pct, stage), total)
+                progress.eta()
+                eta.assert_called_with(100.0, total / 100)
+            progress.set_complete()
+            progress.eta()
+            eta.assert_called_with(100.0, 1.0)
+            self.assertEqual(progress.tick(2, 50, "翻译"), 75)
+
     def test_subtitle_quality_flags_nested_overlaps_and_bilingual_reading_speed(self):
         blocks = [
             "8\n00:00:02,000 --> 00:00:02,700\nToo many letters for this short duration.",

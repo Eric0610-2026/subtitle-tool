@@ -4,6 +4,7 @@ abstract final class _Motion {
   static const feedback = Duration(milliseconds: 120);
   static const content = Duration(milliseconds: 185);
   static const surface = Duration(milliseconds: 230);
+  static const progress = Duration(milliseconds: 145);
   static const settle = Cubic(.22, .72, .22, 1);
   static const standard = Cubic(.3, 0, .25, 1);
 
@@ -37,17 +38,17 @@ class _MotionReveal extends StatefulWidget {
 class _MotionRevealState extends State<_MotionReveal> with SingleTickerProviderStateMixin {
   late final _controller = AnimationController(vsync: this, duration: _Motion.content, value: 1);
   late final _progress = _controller.drive(CurveTween(curve: _Motion.settle));
+  bool _firstBuild = true;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!_Motion.enabled(context)) _controller.value = 1;
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    if (widget.onMount) _controller.forward(from: 0);
+    if (!_Motion.enabled(context)) {
+      _controller.value = 1;
+    } else if (_firstBuild && widget.onMount) {
+      _controller.forward(from: 0);
+    }
+    _firstBuild = false;
   }
 
   @override
@@ -65,15 +66,17 @@ class _MotionRevealState extends State<_MotionReveal> with SingleTickerProviderS
   }
 
   @override
-  Widget build(BuildContext context) => AnimatedBuilder(
-    animation: _progress,
-    child: widget.child,
-    builder: (_, child) {
-      final value = _progress.value;
-      return Opacity(
-        opacity: widget.initialOpacity + (1 - widget.initialOpacity) * value,
-        child: Transform.translate(offset: widget.offset * (1 - value), child: child),
-      );
-    },
+  Widget build(BuildContext context) => FadeTransition(
+    opacity: _progress.drive(Tween(begin: widget.initialOpacity, end: 1.0)),
+    child: MatrixTransition(
+      animation: _progress,
+      alignment: Alignment.topLeft,
+      onTransform: (value) => Matrix4.translationValues(
+        widget.offset.dx * (1 - value),
+        widget.offset.dy * (1 - value),
+        0,
+      ),
+      child: widget.child,
+    ),
   );
 }

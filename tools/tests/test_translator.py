@@ -415,6 +415,36 @@ class TestTranslateOnlyWithTranslation(unittest.TestCase):
                 self.assertEqual(events[-1]["type"], "file_completed")
                 self.assertFalse(state.exists())
 
+    def test_resume_after_crash_combines_checkpoint_and_delta_without_service(self):
+        from subtitle_app.checkpoints import CheckpointJournal
+        from subtitle_app.srt_utils import parse_srt, save_json
+        from subtitle_app.translator import translate_only
+
+        source = _make_srt(self.d / "test.en.srt")
+        state = self.d / "test.en.translate_state.json"
+        save_json(state, {"target_lang": "zh",
+                          "originals": {"0": "Hello world", "1": "This is a test"},
+                          "done": {"0": "你好，世界"}})
+        journal = CheckpointJournal(state)
+        journal.start()
+        journal.append({"done": {"1": "这是一项测试"}})
+        self.assertTrue(journal.path.is_file())
+        self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["done"], {"0": "你好，世界"})
+
+        events = []
+        opts = {"work_dir": str(self.d), "language": "en", "translation_only": True}
+        with patch("subtitle_app.translator.ensure_running", return_value=(False, "不可用", False)) as service, \
+                patch("subtitle_app.translation.TranslationClient._translate_batch") as request:
+            translate_only(source, self.d, self.d / "test.mp3", 1, 1, opts, events.append)
+
+        service.assert_not_called()
+        request.assert_not_called()
+        self.assertEqual([block.text for block in parse_srt(self.d / "test.srt")],
+                         ["你好，世界", "这是一项测试"])
+        self.assertEqual(events[-1]["type"], "file_completed")
+        self.assertFalse(state.exists())
+        self.assertFalse(journal.path.exists())
+
     def test_stop_while_loading_service_preserves_source(self):
         from subtitle_app.translator import translate_only
         source = _make_srt(self.d / "movie.en.srt")
@@ -439,16 +469,24 @@ class TestTranslateOnlyWithTranslation(unittest.TestCase):
 
     def test_aborted_translation_preserves_source_and_resumes(self):
         from subtitle_app.translator import translate_only
+        from subtitle_app.checkpoints import CheckpointJournal
         from subtitle_app.translation import IncompleteTranslation
         from subtitle_app.srt_utils import write_srt, parse_srt
 
-        for translation_only in (False, True):
-            with self.subTest(translation_only=translation_only), tempfile.TemporaryDirectory() as d:
+        for translation_only, collision in ((False, False), (True, False), (True, True)):
+            with self.subTest(translation_only=translation_only, collision=collision), tempfile.TemporaryDirectory() as d:
                 root = Path(d)
                 source = root / "test.en.srt"
                 blocks = [SubtitleBlock(1, 0, 1, "Hello"), SubtitleBlock(2, 1, 2, "World")]
                 write_srt(source, blocks, [b.text for b in blocks])
                 original = source.read_bytes()
+                transcript = root / "test.en.partial.srt"
+                if collision:
+                    write_srt(transcript, blocks[:1], ["Unfinished transcription"])
+                    journal = CheckpointJournal(transcript)
+                    journal.start()
+                    journal.append({"count": 1, "tail_ms": 1000, "segments": [[1000, 2000, "More"]]})
+                    saved = (transcript.read_bytes(), journal.path.read_bytes())
                 video = root / "test.mp4"
                 video.write_bytes(b"original")
                 events = []
@@ -478,7 +516,12 @@ class TestTranslateOnlyWithTranslation(unittest.TestCase):
                 self.assertFalse(any(e.get("percent") == 100 for e in events))
                 state = root / "test.en.translate_state.json"
                 self.assertTrue(state.exists())
-                partial = root / "test.en.partial.srt"
+                partial = Path(next(e["path"] for e in events if e["type"] == "output_path"))
+                if collision:
+                    self.assertNotEqual(partial, transcript)
+                    self.assertEqual((transcript.read_bytes(), journal.path.read_bytes()), saved)
+                else:
+                    self.assertEqual(partial, transcript)
                 self.assertEqual(len(parse_srt(partial)), 2)
                 self.assertIn("你好", partial.read_text(encoding="utf-8"))
 
@@ -489,7 +532,11 @@ class TestTranslateOnlyWithTranslation(unittest.TestCase):
                     translate_only(source, root, video, 0, 1, opts, events.append)
                 self.assertEqual(retry.call_args.args[0], ["World"])
                 self.assertFalse(state.exists())
-                self.assertFalse(partial.exists())
+                if collision:
+                    self.assertTrue(partial.exists())
+                    self.assertEqual((transcript.read_bytes(), journal.path.read_bytes()), saved)
+                else:
+                    self.assertFalse(partial.exists())
                 bump.assert_called_once()
                 self.assertIn("世界", (root / "test.srt").read_text(encoding="utf-8"))
 

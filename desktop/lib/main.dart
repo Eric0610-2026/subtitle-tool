@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -82,11 +83,21 @@ class DesktopState extends ChangeNotifier
   final navigator = GlobalKey<NavigatorState>();
   final directory = TextEditingController();
   final themeUpdates = _PanelUpdates();
-  final queue = _JobQueue();
+  late final _JobQueue queue = _JobQueue(_syncSelection);
+
+  void _syncSelection() {
+    if (busy == 'pipeline') {
+      unawaited(run(() async {
+        await call('change_queue', ['unchecked', queue.unchecked]);
+      }));
+    }
+  }
+
   final progressUpdates = _PanelUpdates();
   final previewUpdates = _PanelUpdates();
   final logUpdates = _PanelUpdates();
-  final logs = <Json>[];
+  final modelUpdates = _PanelUpdates();
+  final logs = ListQueue<Json>();
   final queueScroll = ScrollController();
   Json initial = {};
   Json settings = {};
@@ -250,6 +261,22 @@ class DesktopState extends ChangeNotifier
   Future<dynamic> call(String command, [List<dynamic> args = const []]) =>
       backend!.call(command, args);
 
+  Future<Json> analyze(
+    String text, {
+    required List<String> fields,
+    List<dynamic> fallback = const [],
+    bool paired = false,
+    double? offset,
+  }) async => object(
+    await call('analyze', [
+      text,
+      fallback,
+      paired,
+      offset,
+      if (initial['analyzeFields'] == true) fields,
+    ]),
+  );
+
   Future<void> run(Future<void> Function() operation) async {
     try {
       await operation();
@@ -297,7 +324,9 @@ class DesktopState extends ChangeNotifier
       'trace': trace,
     });
     final limit = (initial['maxLogs'] as int? ?? 500).clamp(1, 10000);
-    if (logs.length > limit) logs.removeRange(0, logs.length - limit);
+    while (logs.length > limit) {
+      logs.removeFirst();
+    }
     if (level == 'ERROR') {
       logUpdates.refresh();
     } else {
@@ -327,7 +356,7 @@ class DesktopState extends ChangeNotifier
   Future<void> refreshModels() async {
     if (busy == 'model') return;
     models = object(await call('model_states'));
-    notifyListeners();
+    modelUpdates.refresh();
   }
 
   void applyPreview(PreviewData value) {
@@ -457,9 +486,13 @@ class DesktopState extends ChangeNotifier
         return;
       case 'model_progress':
         modelDetail = event['message'].toString();
+        modelUpdates.refresh();
+        return;
       case 'models':
         models = object(event['states']);
         modelDetail = '';
+        modelUpdates.refresh();
+        return;
       case 'pause_before_embed':
         pause = event;
         unawaited(_notify('字幕工具等待确认', '打开窗口确认是否嵌入字幕', onlyHidden: true));
@@ -476,6 +509,8 @@ class DesktopState extends ChangeNotifier
         );
         if (busy != 'model') return;
         modelDetail = event['message'].toString();
+        modelUpdates.refresh();
+        return;
       case 'done':
         status = event['stopped'] == true
             ? '已停止'
@@ -801,27 +836,28 @@ class SubtitleApp extends StatelessWidget {
   Widget build(BuildContext context) => ValueListenableBuilder(
     valueListenable: state._windowsReduceMotion,
     builder: (context, reduceMotion, _) {
-      final media = MediaQuery.of(context);
-      final reduced = reduceMotion || media.disableAnimations;
-      return MediaQuery(
-        data: media.copyWith(disableAnimations: reduced),
-        child: ListenableBuilder(
-          listenable: state.themeUpdates,
-          builder: (context, _) => MaterialApp(
-            title: title,
-            debugShowCheckedModeBanner: false,
-            navigatorKey: state.navigator,
-            scaffoldMessengerKey: state.messenger,
-            theme: _theme(Brightness.light, 'light'),
-            darkTheme: _theme(Brightness.dark, 'dark'),
-            themeMode: state.appearance.mode,
-            themeAnimationDuration: reduced ? Duration.zero : _Motion.surface,
-            themeAnimationCurve: _Motion.standard,
-            home: ListenableBuilder(
-              listenable: state,
-              builder: (_, _) => Dashboard(state: state),
-            ),
-          ),
+      final reduced = reduceMotion || MediaQuery.disableAnimationsOf(context);
+      final app = ListenableBuilder(
+        listenable: state.themeUpdates,
+        child: ListenableBuilder(listenable: state, builder: (_, _) => Dashboard(state: state)),
+        builder: (context, home) => MaterialApp(
+          title: title,
+          debugShowCheckedModeBanner: false,
+          navigatorKey: state.navigator,
+          scaffoldMessengerKey: state.messenger,
+          theme: _theme(Brightness.light, 'light'),
+          darkTheme: _theme(Brightness.dark, 'dark'),
+          themeMode: state.appearance.mode,
+          themeAnimationDuration: reduced ? Duration.zero : _Motion.surface,
+          themeAnimationCurve: _Motion.standard,
+          home: home,
+        ),
+      );
+      // Resizing updates constraints and media data without regenerating both themes.
+      return Builder(
+        builder: (context) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(disableAnimations: reduced),
+          child: app,
         ),
       );
     },

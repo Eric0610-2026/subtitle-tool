@@ -3,7 +3,7 @@
 ## 按改动定位
 
 - Windows Flutter 界面在 `desktop/lib/`。窗口看 `main.dart`，主面板和对话框看 `dashboard.dart`、`dialogs.dart`。联调时对照 `backend.dart` 和 `subtitle_app/desktop_backend.py` 的事件协议。
-- `subtitle_app/pipeline.py` 串联转录、翻译与封装。转录看 `transcriber.py`，翻译编排和备份看 `translator.py`，模型请求看 `translation.py`，字幕时序看 `srt_utils.py`，封装看 `muxer.py`。
+- `subtitle_app/pipeline.py` 串联转录、翻译与封装。转录看 `transcriber.py`，翻译编排和备份看 `translator.py`，模型请求看 `translation.py`，增量断点看 `checkpoints.py`，字幕时序看 `srt_utils.py`，封装看 `muxer.py`。
 - 安装、依赖和维护按需查 `README.md`、`docs/开发与维护.md` 和 `tools/requirements.txt`。修改用户可见行为时同步相关文档。
 
 ## 保持的行为

@@ -55,6 +55,61 @@ class TestDesktopRegressions(unittest.TestCase):
             start.assert_not_called()
             self.assertEqual(backend.jobs, [])
 
+    def test_analyze_requests_only_needed_fields_and_supports_legacy_clients(self):
+        text = "1\r\n00:00:01,000 --> 00:00:02,000\r\nHello\r\n你好"
+        fallback = [["1", "Hello\n你好"]]
+        full = self.backend.analyze(text, fallback, True, 1.5)
+        self.assertEqual(set(full), {"text", "blocks", "issues"})
+        self.assertIn("00:00:02,500", full["text"])
+        self.assertIn("此字幕段含未译句（保留原文）", full["issues"][0][3])
+        for fields in (["issues"], ["blocks", "issues"]):
+            self.assertEqual(self.backend.analyze(text, fallback, True, 1.5, fields),
+                             {key: full[key] for key in fields})
+        with patch.object(desktop_backend.srt, "check_subtitle_quality") as check:
+            self.assertEqual(self.backend.analyze(text, offset=1.5, fields=["blocks"]),
+                             {"blocks": full["blocks"]})
+            with patch.object(desktop_backend.srt, "split_srt_blocks") as split:
+                self.assertEqual(self.backend.analyze(text, offset=1.5, fields=["text"]),
+                                 {"text": full["text"]})
+                split.assert_not_called()
+            check.assert_not_called()
+
+    def test_media_preview_prefers_exact_srt_without_scanning_and_orders_alternatives(self):
+        media = self.root / "episode.mp4"
+        media.touch()
+        for name in ("episode.zh.srt", "episode.en.srt", "episode.backup.srt", "episode.partial.srt"):
+            (self.root / name).write_text(name, encoding="utf-8")
+        self.assertEqual(self.backend.preview(str(media), True)["text"], "episode.en.srt")
+        (self.root / "episode.srt").write_text("exact", encoding="utf-8")
+        with patch.object(Path, "iterdir", side_effect=AssertionError("不应扫描同级目录")):
+            self.assertEqual(self.backend.preview(str(media), True)["text"], "exact")
+        media.with_suffix("").mkdir()
+        (self.root / "episode" / "episode.ja.srt").write_text("nested", encoding="utf-8")
+        self.assertEqual(self.backend.preview(str(media), True)["text"], "nested")
+
+    def test_partial_preview_and_mux_replay_delta_before_manual_save(self):
+        from subtitle_app.checkpoints import CheckpointJournal
+        from subtitle_app.srt_utils import parse_srt, parse_srt_text
+        path = self.root / "clip.partial.srt"
+        path.write_text("1\n00:00:00,000 --> 00:00:01,000\nFirst\n", encoding="utf-8")
+        journal = CheckpointJournal(path)
+        journal.start()
+        journal.append({"count": 1, "tail_ms": 1500, "segments": [[2000, 3000, "Second"]]})
+        preview = self.backend.preview(str(path))
+        blocks = parse_srt_text(preview["text"])
+        self.assertEqual([b.text for b in blocks], ["First", "Second"])
+        self.assertEqual(blocks[0].end, 1.5)
+        merged = desktop_backend.muxer._sanitize_srt_for_mux(path)
+        self.assertNotEqual(merged, path)
+        self.assertEqual(parse_srt(merged), blocks)
+        self.assertEqual(len(parse_srt(path)), 1)
+        with patch.object(Path, "replace", side_effect=PermissionError), self.assertRaises(PermissionError):
+            self.backend.save_preview(str(path), preview["text"])
+        self.assertTrue(journal.path.exists())
+        self.backend.save_preview(str(path), preview["text"].replace("First", "Edited"))
+        self.assertFalse(journal.path.exists())
+        self.assertEqual([b.text for b in parse_srt(path)], ["Edited", "Second"])
+
     def test_preview_replace_failure_keeps_original(self):
         path = self.root / "edited.srt"
         path.write_bytes(b"original")

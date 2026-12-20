@@ -11,6 +11,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from . import local_service, muxer, srt_utils as srt, translation
+from .checkpoints import CheckpointJournal, replay_transcript
 from .config import cfg
 from .handoff import HANDOFF_PORT, decode_handoff_request
 from .pipeline import SubtitleWorker
@@ -91,6 +92,7 @@ class DesktopBackend:
                                       if isinstance(path, str) and Path(path).is_absolute()
                                       and Path(path).suffix.lower() in MEDIA_EXTS))
         self.saved_jobs = tuple(self.jobs)
+        self.unchecked: set[Path] = set()
         self._queue_sizes: dict[Path, str] = {}
         self.resume = threading.Condition(self.lock)
         self.hold = False
@@ -152,6 +154,7 @@ class DesktopBackend:
             "videos": [ext[1:] for ext in sorted(srt.VIDEO_EXTS)],
             "languages": vars(cfg.translation_lang_names),
             "themeOverrides": themes,
+            "analyzeFields": True,
             "window": {key: getattr(cfg.app, "window_" + key)
                        for key in ("width", "height", "min_width", "min_height")},
             "maxLogs": cfg.app.max_log_lines,
@@ -240,7 +243,11 @@ class DesktopBackend:
 
     def change_queue(self, action, paths):
         selected = {Path(path) for path in paths}
+        if action == "unchecked":
+            self.unchecked = selected.intersection(self.jobs)
+            return
         if action == "remove":
+            self.unchecked.difference_update(selected)
             self.jobs = [p for p in self.jobs if p not in selected or p in self.batch_paths]
         elif action == "ignore":
             selected.intersection_update(self.jobs)
@@ -291,23 +298,37 @@ class DesktopBackend:
             for directory in (file.parent / stem, file.parent):
                 if not directory.is_dir():
                     continue
-                candidates = [directory / f"{stem}.srt", *sorted(directory.iterdir())]
-                found = next((p for p in candidates if p.is_file() and p.suffix.lower() == ".srt"
-                              and srt.is_source_subtitle_stem(p.stem, stem)), None)
+                direct = directory / f"{stem}.srt"
+                if direct.is_file():
+                    return DesktopBackend.preview(str(direct))
+                found = min((p for p in directory.iterdir() if p.suffix.lower() == ".srt"
+                             and srt.is_source_subtitle_stem(p.stem, stem) and p.is_file()), default=None)
                 if found:
                     return DesktopBackend.preview(str(found))
             return {"text": "", "path": None}
         if file.suffix.lower() != ".srt":
             raise ValueError("请选择 SRT 字幕")
-        return {"text": srt._read_text_auto(file), "path": str(file.resolve())}
+        text = srt._read_text_auto(file)
+        if file.name.lower().endswith(".partial.srt"):
+            blocks = srt.parse_srt_text(text)
+            if replay_transcript(file, blocks):
+                text = "\n\n".join(f"{b.index}\n{b.timing}\n{b.text}" for b in blocks)
+        return {"text": text, "path": str(file.resolve())}
 
     @staticmethod
-    def analyze(text, fallback_rows=(), paired=False, offset=None):
+    def analyze(text, fallback_rows=(), paired=False, offset=None, fields=("text", "blocks", "issues")):
+        """旧客户端默认获取完整结果；分页和偏移无需额外执行全文质检。"""
         if offset is not None:
             text = srt.shift_srt_timestamps(text, offset)
-        blocks = srt.split_srt_blocks(text)
-        return {"text": text, "blocks": blocks, "issues": srt.check_subtitle_quality(
-            blocks, {tuple(row) for row in fallback_rows}, paired)}
+        result = {"text": text} if "text" in fields else {}
+        if "blocks" in fields or "issues" in fields:
+            blocks = srt.split_srt_blocks(text)
+            if "blocks" in fields:
+                result["blocks"] = blocks
+            if "issues" in fields:
+                result["issues"] = srt.check_subtitle_quality(
+                    blocks, {tuple(row) for row in fallback_rows}, paired)
+        return result
 
     def save_preview(self, path, text):
         self.require_idle()
@@ -315,6 +336,8 @@ class DesktopBackend:
         if file.suffix.lower() != ".srt":
             raise ValueError("请选择 SRT 字幕")
         srt.save_subtitle(file, text)
+        if file.name.lower().endswith(".partial.srt"):
+            CheckpointJournal(file).clear()
         self.log(f"已保存字幕：{file.name}")
 
     def require_idle(self):
@@ -400,8 +423,9 @@ class DesktopBackend:
                 self.resume.wait()
             return self.worker.stop_requested
 
-    def start_processing(self, translate=True, retry=False):
-        jobs = [p for p in self.jobs if p not in self.ignored]
+    def start_processing(self, translate=True, retry=False, unchecked=()):
+        excluded = set(map(Path, unchecked)).intersection(self.jobs)
+        jobs = [p for p in self.jobs if p not in self.ignored and p not in excluded]
         if not jobs:
             raise ValueError("请先添加待处理的视频或音频")
         opts = {
@@ -416,6 +440,7 @@ class DesktopBackend:
             history = load_history(self.history_path)
             opts["_completed_paths"] = {Path(path).resolve() for path in history["done"]}
             opts["_completed_outputs"] = history["outputs"]
+        self.unchecked = excluded
         self.launch("pipeline", self.process, opts)
 
     def process(self, opts):
@@ -466,10 +491,10 @@ class DesktopBackend:
 
             terminal = {}
             with self.lock:
-                if not any(p not in self.ignored and p not in seen for p in self.jobs) or self.checkpoint():
+                if not any(p not in self.ignored and p not in self.unchecked and p not in seen for p in self.jobs) or self.checkpoint():
                     break
                 # 暂停等待会释放锁，恢复后再选取任务并立即标记本批。
-                jobs = [p for p in self.jobs if p not in self.ignored and p not in seen]
+                jobs = [p for p in self.jobs if p not in self.ignored and p not in self.unchecked and p not in seen]
                 if not jobs:
                     break
                 overall = srt.OverallProgress(len(jobs), cfg.progress.transcribe_weight)
@@ -676,6 +701,8 @@ class DesktopBackend:
                 if not self.worker.stop_requested and source.resolve() != result.resolve():
                     try:
                         source.unlink()
+                        if source.name.lower().endswith(".partial.srt"):
+                            CheckpointJournal(source).clear()
                         self.log(f"已删除源文件：{source.name}")
                     except OSError as error:
                         self.log(f"删除源文件失败：{error}", "WARNING")
@@ -704,7 +731,7 @@ def main():
 
     def send(message):
         with write_lock:
-            wire.write(json.dumps(message, ensure_ascii=False) + "\n")
+            wire.write(json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n")
             wire.flush()
 
     log_path = ROOT / "logs" / "subtitle_tool.log"

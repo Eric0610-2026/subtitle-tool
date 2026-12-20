@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 
+from .checkpoints import replay_transcript
 from .config import cfg
 from .srt_utils import parse_srt, write_srt, sanitize_blocks
 
@@ -34,11 +35,13 @@ def _sanitize_srt_for_mux(srt_path: Path) -> Path:
         return srt_path
     if not blocks:
         return srt_path
+    restored = replay_transcript(srt_path, blocks)
     before = [(b.start, b.end) for b in blocks]
     sanitize_blocks(blocks)
     # 先比较块数：sanitize_blocks 会就地过滤空文本块，块数可能减少；
     # 若只用 zip 比较公共前缀，末尾空块被过滤时会被误判为"未变化"而跳过净化。
-    if len(before) == len(blocks) and all(times == (b.start, b.end) for times, b in zip(before, blocks)):
+    if not restored and len(before) == len(blocks) and all(
+            times == (b.start, b.end) for times, b in zip(before, blocks)):
         return srt_path
     out = _temporary_output(srt_path.parent, ".mux.sanitized.srt")
     try:

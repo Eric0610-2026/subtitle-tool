@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
+from .checkpoints import CheckpointJournal
 from .config import cfg
 from .srt_utils import (
     SUB_EXTS, PREVIEW_BLOCK_LIMIT, SubtitleBlock, safe_stem, parse_srt, sanitize_blocks, write_srt,
@@ -243,6 +244,11 @@ def _translate_cues(blocks: list[SubtitleBlock], source_srt: Path, item: Path,
         else:
             partial_blocks = blocks
         partial_path = source_srt.with_name(source_srt.stem + ".partial.srt")
+        if CheckpointJournal(partial_path).path.exists():
+            # 同名的转写任务尚有增量断点。另存译文，不占用或清理那份转写。
+            with tempfile.NamedTemporaryFile(dir=source_srt.parent, prefix=source_srt.stem + ".",
+                                             suffix=".translated.partial.srt", delete=False) as tmp:
+                partial_path = Path(tmp.name)
         write_srt(partial_path, partial_blocks, partial_texts)
         post({"type": "log", "level": "WARNING",
               "message": f"{e}；部分字幕保存至 {partial_path.name}，已暂停内嵌与清理"})
@@ -491,14 +497,15 @@ def _finish_output(source_srt: Path, translated_srt: Path, output_dir: Path, ite
     # ── 记录进度 ──
     if opts.get("translate_enabled", True):
         state_path = source_srt.with_name(source_srt.stem + ".translate_state.json")
-        if state_path.exists():
-            try:
+        try:
+            if state_path.exists():
                 state_path.unlink()
                 post({"type": "log", "message": "翻译状态文件已清除", "level": "INFO"})
-            except OSError as e:
-                logger.warning("删除翻译状态文件失败: %s", e)
+            CheckpointJournal(state_path).clear()
+        except OSError as e:
+            logger.warning("删除翻译状态文件失败: %s", e)
         partial_path = source_srt.with_name(source_srt.stem + ".partial.srt")
-        if partial_path.exists():
+        if partial_path.exists() and not CheckpointJournal(partial_path).path.exists():
             _safe_unlink(partial_path, post, "旧部分字幕")
     try:
         _record_progress(opts["work_dir"], item, output, opts)

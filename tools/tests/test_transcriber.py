@@ -13,7 +13,8 @@ from subtitle_app.transcriber import (
     Transcriber, split_long_blocks, MAX_BLOCK_DURATION,
     _parse_ffmpeg_time, _dedupe_adjacent_blocks,
 )
-from subtitle_app.srt_utils import SubtitleBlock
+from subtitle_app.checkpoints import CheckpointJournal
+from subtitle_app.srt_utils import SubtitleBlock, parse_srt
 
 
 class TestTranscriberClearCache(unittest.TestCase):
@@ -371,6 +372,84 @@ class TestTranscribeVideoBasic(unittest.TestCase):
                 saved = parse_srt(Path(d) / "test.partial.srt")
                 self.assertEqual([block.text for block in saved], ["Saved progress."])
                 self.assertEqual(saved[0].end, 1.0)
+
+    def test_incremental_checkpoint_and_retry(self):
+        for mode in ("success", "failure", "disabled", "interrupt"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                video = Path(d) / "test.mp4"
+                video.touch()
+                path = Path(d) / "test.partial.srt"
+                journal = CheckpointJournal(path)
+
+                def segments():
+                    yield SimpleNamespace(start=0, end=1, text="First.")
+                    if mode == "failure":
+                        with patch.object(CheckpointJournal, "append", side_effect=OSError("full")):
+                            yield SimpleNamespace(start=1, end=2, text="Second.")
+                        self.assertEqual(len(parse_srt(path)), 2)
+                        yield SimpleNamespace(start=2, end=3, text="Third.")
+                        self.assertEqual(Transcriber._read_checkpoint(path, self.post)[1], 3)
+                        return
+                    yield SimpleNamespace(start=10, end=11.1234, text="After gap.")
+                    if mode == "disabled":
+                        return
+                    self.assertEqual(len(parse_srt(path)), 1)
+                    blocks, offset = Transcriber._read_checkpoint(path, self.post)
+                    self.assertEqual(offset, 11.123)
+                    self.assertEqual(blocks[0].end, 3)
+                    self.assertEqual(blocks[1].text, "After gap.")
+                    if mode == "interrupt":
+                        raise RuntimeError("interrupted")
+
+                model = MagicMock()
+                model.transcribe.return_value = (segments(), SimpleNamespace(language="en"))
+                opts = {**self.base_opts, "extract_audio": False, "checkpoint_interval": 1,
+                        "checkpoint_enabled": mode != "disabled"}
+                with patch.object(self.t, "load_whisper_model", return_value=model), \
+                        patch.object(self.t, "get_duration", return_value=100), \
+                        patch("subtitle_app.transcriber.cfg.whisper.silence_gap_seconds", 2):
+                    if mode == "interrupt":
+                        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                            self.t.transcribe_video(video, Path(d), opts)
+                        self.assertEqual(len(parse_srt(path)), 2)
+                    elif mode == "disabled":
+                        with patch("subtitle_app.transcriber.CheckpointJournal") as factory:
+                            self.t.transcribe_video(video, Path(d), opts)
+                            factory.assert_not_called()
+                    else:
+                        self.t.transcribe_video(video, Path(d), opts)
+                self.assertEqual(path.exists(), mode == "interrupt")
+                self.assertFalse(journal.path.exists())
+
+    def test_missing_checkpoint_file_rebuilds_snapshot_before_more_appends(self):
+        blocks = [SubtitleBlock(i + 1, i, i + 1, f"Line {i}") for i in range(3)]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "test.partial.srt"
+            journal = CheckpointJournal(path)
+            for missing in (path, journal.path):
+                with self.subTest(missing=missing.name):
+                    saved = Transcriber._checkpoint_segments(journal, blocks[:1], 0)
+                    missing.unlink()
+                    saved = Transcriber._checkpoint_segments(journal, blocks[:2], saved)
+                    self.assertEqual(parse_srt(path), blocks[:2])
+                    Transcriber._checkpoint_segments(journal, blocks, saved)
+                    restored, offset = Transcriber._read_checkpoint(path, self.post)
+                    self.assertEqual(restored, blocks)
+                    self.assertEqual(offset, 3)
+
+    def test_invalid_delta_preserves_previous_complete_record(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "test.partial.srt"
+            Transcriber._write_partial_srt(path, [SubtitleBlock(1, 0, 1, "Old.")])
+            self.assertEqual(Transcriber._read_checkpoint(path, self.post)[1], 1)
+            valid = {"count": 1, "tail_ms": 1000, "segments": [[1000, 2000, "New."]]}
+            next_row = {"count": 2, "tail_ms": 2500, "segments": [[2500, 3000, "Later."]]}
+            for invalid in (valid, {**next_row, "segments": next_row["segments"] + [[4, 3, "Bad."]]},
+                            {**next_row, "tail_ms": float("inf")}):
+                with patch.object(CheckpointJournal, "records", return_value=[valid, invalid, next_row]):
+                    blocks, offset = Transcriber._read_checkpoint(path, self.post)
+                self.assertEqual(offset, 2)
+                self.assertEqual([b.text for b in blocks], ["Old.", "New."])
 
     def test_live_preview_emits_contiguous_first_100_without_stopping_progress(self):
         from subtitle_app.srt_utils import parse_srt

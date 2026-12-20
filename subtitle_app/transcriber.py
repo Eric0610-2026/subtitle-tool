@@ -7,7 +7,6 @@ import gc
 import logging
 import math
 import re
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -15,10 +14,11 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from .checkpoints import CheckpointJournal, replay_transcript
 from .config import cfg
 from .srt_utils import (
     make_post_mapper, safe_stem, fmt_duration, seconds_to_srt_time,
-    SubtitleBlock, sanitize_blocks, parse_srt, split_sentences,
+    SubtitleBlock, sanitize_blocks, parse_srt, save_subtitle, split_sentences,
     PREVIEW_BLOCK_LIMIT, collapse_repeated_letters,
 )
 
@@ -291,6 +291,7 @@ class Transcriber:
             return [], 0.0
         try:
             parsed = parse_srt(path)
+            replay_transcript(path, parsed)
             if parsed:
                 for block in parsed:
                     block.text = collapse_repeated_letters(block.text)
@@ -380,6 +381,7 @@ class Transcriber:
         if checkpoint_enabled:
             try:
                 Transcriber._write_partial_srt(partial_srt, blocks)
+                CheckpointJournal(partial_srt).clear()
                 logger.info("异常时已保存断点: %s (%d 段)", partial_srt, len(blocks))
             except Exception as save_err:
                 logger.warning("保存断点失败: %s", save_err)
@@ -532,6 +534,8 @@ class Transcriber:
                 if blocks:
                     t_post({"type": "preview", "message": "\n\n".join(
                         f"{b.index}\n{b.timing}\n{b.text}" for b in blocks[:PREVIEW_BLOCK_LIMIT])})
+                journal = CheckpointJournal(partial_srt) if checkpoint_enabled else None
+                saved_count = 0
                 for seg in segments:
                     if checkpoint and checkpoint():
                         # 公共异常处理保存 checkpoint，避免停止时重复写盘。
@@ -550,11 +554,8 @@ class Transcriber:
                         t_post({"type": "preview_append",
                                 "message": f"{block.index}\n{block.timing}\n{block.text}"})
                     # ── 定期写入断点文件 ──
-                    if checkpoint_enabled and partial_srt and len(blocks) % checkpoint_interval == 0:
-                        try:
-                            Transcriber._write_partial_srt(partial_srt, blocks)
-                        except OSError as e:
-                            logger.warning("断点写入失败: %s", e)
+                    if journal is not None and len(blocks) % checkpoint_interval == 0:
+                        saved_count = self._checkpoint_segments(journal, blocks, saved_count)
                 if checkpoint and checkpoint():
                     raise RuntimeError("用户停止")
                 sanitize_blocks(blocks)
@@ -575,12 +576,13 @@ class Transcriber:
                     preview_lines.append("")
                 t_post({"type": "preview", "message": "\n".join(preview_lines)})
                 # ── 转写完成，清理断点文件 ──
-                if checkpoint_enabled and partial_srt and partial_srt.exists():
+                if journal is not None:
                     try:
                         partial_srt.unlink(missing_ok=True)
+                        journal.clear()
                         logger.debug("断点文件已清理: %s", partial_srt)
-                    except OSError:
-                        pass
+                    except OSError as error:
+                        logger.warning("转写断点清理失败: %s", error)
                 t_post({"type": "progress", "percent": 100, "stage": "转写完成",
                         "detail": f"转写完成：{len(blocks)} 段字幕（{detected_lang}）"})
                 t_post({"type": "log", "message": f"转写完成：{len(blocks)} 段字幕（{detected_lang}）", "level": "INFO"})
@@ -591,9 +593,31 @@ class Transcriber:
                 raise
 
     @staticmethod
+    def _checkpoint_segments(journal: CheckpointJournal, blocks: List[SubtitleBlock],
+                             saved_count: int) -> int:
+        """返回已提交的段数，0 表示下次需要重新写完整快照。"""
+        if saved_count:
+            # 静音可能延长上批最后一段，其余旧段不变。
+            rows = [[round(b.start * 1000), round(b.end * 1000), b.text] for b in blocks[saved_count:]]
+            # Whisper 偶尔产生零时长片段，保留其旧版 SRT 恢复语义。
+            if all(0 <= start < end for start, end, _ in rows):
+                try:
+                    journal.append({"count": saved_count, "segments": rows,
+                                    "tail_ms": round(blocks[saved_count - 1].end * 1000)})
+                    return len(blocks)
+                except OSError as error:
+                    logger.warning("转写增量写入失败，改存完整断点：%s", error)
+        try:
+            Transcriber._write_partial_srt(journal.snapshot, blocks)
+            journal.start()
+            return len(blocks)
+        except OSError as error:
+            logger.warning("转写断点保存或增量日志初始化失败：%s", error)
+            return 0
+
+    @staticmethod
     def _write_partial_srt(path: Path, blocks: List[SubtitleBlock]) -> None:
         """原子写入部分 SRT 文件（用于断点续转），自动过滤空文本条目并重编号"""
-        tmp = path.with_suffix(path.suffix + ".tmp")
         lines = []
         idx = 0
         for b in blocks:
@@ -605,12 +629,7 @@ class Transcriber:
             lines.append(b.timing)
             lines.append(text)
             lines.append("")
-        tmp.write_text("\n".join(lines), encoding="utf-8")
-        try:
-            tmp.replace(path)
-        except OSError:
-            shutil.copy2(str(tmp), str(path))
-            tmp.unlink(missing_ok=True)
+        save_subtitle(path, "\n".join(lines))
 
     def get_duration(self, video: Path, ffprobe: str) -> float:
         proc = None

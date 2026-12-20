@@ -27,8 +27,10 @@ tools/ffprobe.exe
 # 运行时缓存/进度文件
 cache/
 *.partial.srt
+*.partial.srt.delta
 *.partial.srt.tmp
 *.translate_state.json
+*.translate_state.json.delta
 *.translate_state.json.*.tmp
 *.translated.tmp.srt
 *.mux.sanitized.srt

@@ -16,7 +16,7 @@ import uuid
 import concurrent.futures
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
 from itertools import takewhile
@@ -24,11 +24,12 @@ from pathlib import Path
 from threading import Event, Lock
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from .checkpoints import CheckpointJournal
 from .config import cfg
 from .local_service import local_model_name, translation_endpoint, trusted_service
 from .srt_utils import (
     PREVIEW_BLOCK_LIMIT, SubtitleBlock, split_sentences, sentence_cache_key,
-    load_json, save_json, is_cjk,
+    load_json, save_json, atomic_write_text, is_cjk,
 )
 
 logger = logging.getLogger(__name__)
@@ -360,6 +361,8 @@ class _TranslationPlan:
     pending: Dict[str, List[int]]
     is_bilingual: bool
     state_path: Optional[Path]
+    journal: Optional[CheckpointJournal] = None
+    dirty: set[int] = field(default_factory=set)
 
 
 class TranslationClient:
@@ -521,11 +524,19 @@ class TranslationClient:
                 self.post_ui({"type": "log", "level": "WARNING",
                               "message": f"断点格式异常，已保留为 {saved.name}，重新翻译"})
                 state = {}
-            done = state.get("done", {}) if (
-                state.get("target_lang") == self.target_lang
-                and state.get("name_glossary", "") == self._glossary_fingerprint
-            ) else {}
             saved_originals = state.get("originals", {})
+            done = {}
+            if (state.get("target_lang") == self.target_lang
+                    and state.get("name_glossary", "") == self._glossary_fingerprint):
+                done = state.get("done", {})
+                for record in CheckpointJournal(state_path).records():
+                    entries = record.get("done")
+                    if not isinstance(entries, dict) or not all(
+                            key in saved_originals and isinstance(value, str) and value.strip()
+                            for key, value in entries.items()):
+                        logger.warning("翻译增量内容无效，仅恢复此前有效记录：%s", state_path.name)
+                        break
+                    done.update(entries)
             for gsid, _, _ in flat:
                 gsid_str = str(gsid)
                 zh_done = done.get(gsid_str, "")
@@ -570,15 +581,47 @@ class TranslationClient:
         return _TranslationPlan(blocks, flat, gsid_to_para, sent_originals, sent_trans,
                                 pending, is_bilingual, state_path)
 
-    def _save_state(self, plan: _TranslationPlan) -> None:
-        if plan.state_path:
-            save_json(plan.state_path, {
-                "target_lang": self.target_lang,
-                "name_glossary": self._glossary_fingerprint,
-                "done": _snapshot_done(plan.translated, self._cache_lock),
-                "originals": plan.originals,
-                "updated_at": datetime.now().isoformat(),
-            })
+    def _save_state(self, plan: _TranslationPlan, *, final: bool = True) -> None:
+        """首批、收尾写完整 JSON，中间只追加上次快照后写入的有效译文。"""
+        path = plan.state_path
+        if not path:
+            return
+        if not final and plan.journal:
+            # 工作线程可能乱序完成或一次回填多个重复句，不能用批号推断增量。
+            with self._cache_lock:
+                delta = {str(i): plan.translated[i] for i in plan.dirty}
+                plan.dirty.clear()
+            if not delta:
+                return
+            try:
+                plan.journal.append({"done": delta})
+                return
+            except OSError as error:
+                logger.warning("翻译增量写入失败，改存完整断点：%s", error)
+
+        with self._cache_lock:
+            done = _nonempty_done(plan.translated)
+            plan.dirty.clear()
+        state = {
+            "target_lang": self.target_lang,
+            "name_glossary": self._glossary_fingerprint,
+            "done": done,
+            "originals": plan.originals,
+            "updated_at": datetime.now().isoformat(),
+        }
+        # 不采用原地复制回退。若替换失败，旧快照和配套日志仍然可用。
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(path, json.dumps(state, ensure_ascii=False, separators=(",", ":")))
+        journal = CheckpointJournal(path)
+        plan.journal = None
+        if final:
+            journal.clear()
+        else:
+            try:
+                journal.start()
+                plan.journal = journal
+            except OSError as error:
+                logger.warning("无法初始化翻译增量日志，已保存完整断点：%s", error)
 
     def _batch_context(self, plan: _TranslationPlan, first_id: int) -> str:
         """只取首句之前同段的已译句，缓存、断点和重复句也按原文位置取值。"""
@@ -617,7 +660,7 @@ class TranslationClient:
             applied = _apply_batch_translations(
                 batch, translations, plan.pending, plan.translated, self.cache,
                 self._cache_lock, self._cache_model, plan.is_bilingual,
-                self.target_lang, self.name_translations)
+                self.target_lang, self.name_translations, dirty=plan.dirty if plan.state_path else None)
             return sum(1 for _, text in applied if text)
 
         self.post_ui({"type": "log", "level": "INFO",
@@ -652,7 +695,7 @@ class TranslationClient:
                     if count:
                         publish_preview(first_id)
                     if number in (1, total) or number % STATE_CHECKPOINT_BATCHES == 0:
-                        self._save_state(plan)
+                        self._save_state(plan, final=number == total)
                     self.post_ui({
                         "type": "progress", "percent": number / total * 95,
                         "stage": "翻译", "detail": f"批次 {number}/{total} 完成",
@@ -1066,16 +1109,6 @@ def _nonempty_done(sent_trans: Dict[int, str]) -> Dict[str, str]:
     }
 
 
-def _snapshot_done(sent_trans: Dict[int, str], lock: Lock) -> Dict[str, str]:
-    """在锁内对非空译文做快照再落盘。
-
-    保存断点时其它批次的 worker 可能正并发写入 sent_trans，
-    主线程直接迭代会抛 "dictionary changed size during iteration"。
-    """
-    with lock:
-        return _nonempty_done(sent_trans)
-
-
 def _apply_batch_translations(
     batch: List[str],
     translations: List[Dict],
@@ -1087,6 +1120,7 @@ def _apply_batch_translations(
     is_bilingual: bool = True,
     target_lang: str = "zh",
     name_translations: Optional[Dict[str, str]] = None,
+    *, dirty: Optional[set[int]] = None,
 ) -> List[Tuple[str, str]]:
     """把一批 API 结果写回 sent_trans / cache。
 
@@ -1145,10 +1179,10 @@ def _apply_batch_translations(
             cache[key] = zh
             for gsid in t2g.get(orig_text, []):
                 # 不覆盖已有更好结果
-                if not str(sent_trans.get(gsid, "")).strip():
+                if not str(sent_trans.get(gsid, "")).strip() or sent_trans.get(gsid) == orig_text:
                     sent_trans[gsid] = zh
-                elif sent_trans.get(gsid) == orig_text and zh != orig_text:
-                    sent_trans[gsid] = zh
+                    if dirty is not None:
+                        dirty.add(gsid)
         applied.append((orig_text, zh))
     return applied
 

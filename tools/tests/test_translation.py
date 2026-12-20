@@ -8,6 +8,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from subtitle_app.checkpoints import CheckpointJournal
 from subtitle_app.srt_utils import SubtitleBlock
 
 from subtitle_app.translation import (
@@ -620,6 +621,108 @@ class TestStopAndBreaker(unittest.TestCase):
     def _blocks(n):
         return [SubtitleBlock(index=i, start=i, end=i + 1, text=f"T{i}")
                 for i in range(1, n + 1)]
+
+    def test_periodic_delta_contains_new_ids_and_final_snapshot_is_complete(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d) / "clip.translate_state.json"
+            client = self._client(d, batch_size=1)
+            blocks = self._blocks(7)
+            blocks[-1].text = "T2"  # 同一句在尾部再次出现。
+            first_saved, fifth_saved = threading.Event(), threading.Event()
+            journal = CheckpointJournal(state)
+            first = None
+
+            def translate(texts, *_):
+                if texts[0] == "T2":
+                    self.assertTrue(first_saved.wait(3))
+                if texts[0] == "T6":
+                    self.assertTrue(fifth_saved.wait(3))
+                return [{"id": 1, "zh": "译" + texts[0]}]
+
+            def progress(event):
+                nonlocal first
+                if event.get("detail") == "批次 1/6 完成":
+                    first = state.read_bytes()
+                    first_saved.set()
+                if event.get("detail") == "批次 5/6 完成":
+                    try:
+                        self.assertEqual(state.read_bytes(), first)
+                        self.assertEqual(list(journal.records()), [{"done": {
+                            "1": "译T2", "2": "译T3", "3": "译T4", "4": "译T5", "6": "译T2"}}])
+                        fresh = TranslationClient(Path(d) / "fresh.json", lambda e: None)
+                        restored = fresh._prepare_translation(blocks, True, state)
+                        self.assertEqual(restored.pending, {"T6": [5]})
+                    finally:
+                        fifth_saved.set()
+
+            client.post_ui = progress
+            client._translate_batch = translate
+            result = client.translate_blocks(blocks, "en", True, state)
+            self.assertEqual(result, ["译" + b.text for b in blocks])
+            self.assertEqual(len(json.loads(state.read_bytes())["done"]), 7)
+            self.assertFalse(journal.path.exists())
+
+    def test_damaged_delta_stops_at_last_committed_record_and_rechecks_source(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d) / "clip.translate_state.json"
+            blocks = self._blocks(4)
+            c = self._client(d)
+            plan = c._prepare_translation(blocks, True, state)
+            plan.translated[0] = "第一句"
+            c._save_state(plan, final=False)
+            journal = plan.journal
+            for i in range(1, 4):
+                journal.append({"done": {str(i): f"译文{i}"}})
+            lines = journal.path.read_bytes().splitlines(keepends=True)
+            for damaged in (lines[2][:-3], lines[2].replace(b'"2"', b'"3"') + lines[3], lines[3]):
+                with self.subTest(damaged=damaged):
+                    journal.path.write_bytes(b"".join(lines[:2]) + damaged)
+                    self.assertEqual(c._prepare_translation(blocks, True, state).pending,
+                                     {"T3": [2], "T4": [3]})
+            journal.path.write_bytes(b"".join(lines))
+            blocks[1].text = "Changed"
+            self.assertEqual(c._prepare_translation(blocks, True, state).pending, {"Changed": [1]})
+            other = self._client(d, name_translations={"Ann": "安"})
+            self.assertEqual(len(other._prepare_translation(blocks, True, state).pending), 4)
+            edited = json.loads(state.read_bytes())
+            edited["done"]["0"] = "手工修改"
+            state.write_text(json.dumps(edited), encoding="utf-8")
+            restored = c._prepare_translation(blocks, True, state)
+            self.assertEqual(restored.translated[0], "手工修改")
+            self.assertEqual(len(restored.pending), 3)
+
+    def test_append_failure_rebases_and_failed_replace_preserves_prior_checkpoint(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d) / "clip.translate_state.json"
+            client = self._client(d)
+            plan = client._prepare_translation(self._blocks(3), True, state)
+            plan.translated[0] = "甲"
+            client._save_state(plan, final=False)
+            plan.translated[1] = "乙"
+            plan.dirty.add(1)
+            with patch.object(CheckpointJournal, "append", side_effect=OSError("disk")):
+                client._save_state(plan, final=False)
+            self.assertEqual(json.loads(state.read_bytes())["done"], {"0": "甲", "1": "乙"})
+            plan.translated[2] = "丙"
+            plan.dirty.add(2)
+            client._save_state(plan, final=False)
+            previous = (state.read_bytes(), plan.journal.path.read_bytes())
+            with patch.object(Path, "replace", side_effect=PermissionError), self.assertRaises(PermissionError):
+                client._save_state(plan)
+            self.assertEqual((state.read_bytes(), plan.journal.path.read_bytes()), previous)
+            self.assertFalse(client._prepare_translation(self._blocks(3), True, state).pending)
+
+    def test_foreign_delta_file_is_not_replaced_or_deleted(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d) / "clip.translate_state.json"
+            c = self._client(d)
+            plan = c._prepare_translation(self._blocks(1), True, state)
+            journal = CheckpointJournal(state)
+            journal.path.write_bytes(b"unrelated")
+            c._save_state(plan, final=False)
+            self.assertIsNone(plan.journal)
+            c._save_state(plan)
+            self.assertEqual(journal.path.read_bytes(), b"unrelated")
 
     def test_invalid_checkpoint_kept_and_retranslated(self):
         for raw in ("null", "[]", '{"done":[]}', '{"originals":null}'):
