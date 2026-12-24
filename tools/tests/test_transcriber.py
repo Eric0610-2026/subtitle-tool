@@ -14,7 +14,7 @@ from subtitle_app.transcriber import (
     _parse_ffmpeg_time, _dedupe_adjacent_blocks,
 )
 from subtitle_app.checkpoints import CheckpointJournal
-from subtitle_app.srt_utils import SubtitleBlock, parse_srt
+from subtitle_app.srt_utils import SubtitleBlock, parse_srt, parse_srt_text
 
 
 class TestTranscriberClearCache(unittest.TestCase):
@@ -203,6 +203,22 @@ class TestSplitLongBlocks(unittest.TestCase):
         self.assertEqual(len(out), 2)
         self.assertEqual([b.text for b in out], ["やらして", "违います"])
         self.assertEqual([b.index for b in out], [1, 2])
+        self.assertEqual((out[0].start, out[0].end), (0.0, 10.0))
+
+    def test_duplicate_gap_boundary_and_nested_overlap(self):
+        blocks = [
+            SubtitleBlock(1, 0, 1.1, " はい "),
+            SubtitleBlock(2, 1.6, 3, "はい"),
+            SubtitleBlock(3, 2, 2.2, "はい"),
+            SubtitleBlock(4, 3.501, 4, "はい"),
+            SubtitleBlock(5, 4, 5, "はい！"),
+        ]
+        self.assertEqual(_dedupe_adjacent_blocks(blocks), [
+            SubtitleBlock(1, 0, 3, "はい"),
+            SubtitleBlock(2, 3.501, 4, "はい"),
+            SubtitleBlock(3, 4, 5, "はい！"),
+        ])
+        self.assertEqual(blocks[0].end, 1.1)
 
     def test_empty_dropped_and_sentence_split(self):
         # 空白块被过滤，序号重编号
@@ -450,6 +466,67 @@ class TestTranscribeVideoBasic(unittest.TestCase):
                     blocks, offset = Transcriber._read_checkpoint(path, self.post)
                 self.assertEqual(offset, 2)
                 self.assertEqual([b.text for b in blocks], ["Old.", "New."])
+
+    def test_duplicate_segments_in_live_preview_and_final_srt(self):
+        events = []
+        segments = [
+            (73.860, 76.820, "おはよう"), (76.820, 83.270, "おはよう"),
+            (83.270, 83.610, "おはよう"), (83.610, 86.170, "おはよう"),
+            (258.270, 258.790, "え？"), (258.790, 258.910, "え？"),
+            (261.840, 261.940, "え？"), (265.920, 265.960, "え？"),
+            (265.960, 266.020, "え？"), (266.620, 266.700, "え？"),
+        ]
+        model = MagicMock()
+        model.transcribe.return_value = (
+            (SimpleNamespace(start=a, end=b, text=t) for a, b, t in segments),
+            SimpleNamespace(language="ja"))
+        with tempfile.TemporaryDirectory() as d, \
+                patch.object(self.t, "load_whisper_model", return_value=model):
+            result, _ = self.t.transcribe_video(Path(d) / "test.wav", Path(d), {
+                **self.base_opts, "post": events.append, "extract_audio": False, "_ffprobe": None,
+            })
+            saved = parse_srt(result)
+        previews = [e for e in events if e["type"] in ("preview", "preview_append")]
+        live = []
+        for event in previews[:-1]:
+            rows = parse_srt_text(event["message"])
+            if event["type"] == "preview":
+                live = rows
+            else:
+                live.extend(rows)
+        self.assertEqual(sum(e["type"] == "preview_append" for e in previews), 5)
+        self.assertEqual([b.index for b in live], [1, 2, 3, 4, 5])
+        self.assertEqual([b.start for b in live], [73.86, 258.27, 261.84, 265.92, 266.62])
+        self.assertEqual([b.end for b in live], [86.17, 258.91, 261.94, 266.02, 266.70])
+        self.assertEqual([b.text for b in saved], ["おはよう"] + ["え？"] * 4)
+        self.assertEqual([b.start for b in saved], [b.start for b in live])
+        self.assertEqual([saved[i] for i in (0, 1, 3)], [live[i] for i in (0, 1, 3)])
+        self.assertEqual(parse_srt_text(previews[-1]["message"]), saved)
+
+    def test_resume_merges_long_repeat_at_preview_limit(self):
+        events = []
+        completed = [SubtitleBlock(i + 1, i, i + 1, str(i)) for i in range(99)]
+        completed.extend([SubtitleBlock(100, 99, 109, "おはよう"),
+                          SubtitleBlock(101, 109, 119, "おはよう")])
+        model = MagicMock()
+        model.transcribe.return_value = (
+            iter([SimpleNamespace(start=0.5, end=2, text="おはよう"),
+                  SimpleNamespace(start=2, end=3, text="次")]), SimpleNamespace(language="ja"))
+        with tempfile.TemporaryDirectory() as d, \
+                patch.object(self.t, "load_whisper_model", return_value=model), \
+                patch.object(self.t, "_trim_for_resume", return_value=(Path(d) / "trim.wav", 119)):
+            Transcriber._write_partial_srt(Path(d) / "test.partial.srt", completed)
+            result, _ = self.t.transcribe_video(Path(d) / "test.wav", Path(d), {
+                **self.base_opts, "post": events.append, "extract_audio": False, "_ffprobe": None,
+                "checkpoint_interval": 1,
+            })
+            saved = parse_srt(result)
+        previews = [parse_srt_text(e["message"]) for e in events if e["type"] == "preview"]
+        self.assertEqual([len(p) for p in previews], [100, 100, 101])
+        self.assertFalse(any(e["type"] == "preview_append" for e in events))
+        self.assertEqual(previews[0][-1].end, 119)
+        self.assertEqual(previews[1][-1], SubtitleBlock(100, 99, 121, "おはよう"))
+        self.assertEqual(saved, previews[1] + [SubtitleBlock(101, 121, 122, "次")])
 
     def test_live_preview_emits_contiguous_first_100_without_stopping_progress(self):
         from subtitle_app.srt_utils import parse_srt

@@ -361,7 +361,10 @@ class Transcriber:
         # ── 偏移时间戳 ──
         seg_start = seg.start + resume_offset
         seg_end = seg.end + resume_offset
-        if blocks and seg_start - blocks[-1].end > cfg.whisper.silence_gap_seconds:
+        # 静音补时不能改变同文段之间的间隔，也不能延长刚合并的末段。
+        if (blocks and blocks[-1].text != text
+                and seg_start - blocks[-1].end > cfg.whisper.silence_gap_seconds
+                and not (len(blocks) >= 2 and _is_duplicate(blocks[-2], blocks[-1]))):
             # 延长前一块字幕到下一段开始前 0.3 秒，
             # 但限制延长不超过 silence_gap_seconds，防止长静音造出超长字幕
             new_end = seg_start - 0.3
@@ -388,9 +391,7 @@ class Transcriber:
         # 实时事件只发送前 100 段；中断时补齐全文，仍由界面保留冻结显示。
         # 保存必须回写断点，不能生成会被下一次任务误认成品的同名 SRT。
         try:
-            text = "\n\n".join(
-                f"{i}\n{b.timing}\n{b.text.strip()}"
-                for i, b in enumerate((b for b in blocks if b.text.strip()), 1))
+            text = _preview_text(_dedupe_adjacent_blocks(blocks))
             post({"type": "preview", "message": text,
                   "source_path": str(partial_srt)})
         except Exception as preview_err:
@@ -530,10 +531,10 @@ class Transcriber:
                 t_post({"type": "language", "message": f"语言：{detected_lang}"})
 
                 source_srt = output_dir / f"{safe_stem(video.name)}.{detected_lang}.srt"
-                # ── 从断点 segments 开始累积 ──
-                if blocks:
-                    t_post({"type": "preview", "message": "\n\n".join(
-                        f"{b.index}\n{b.timing}\n{b.text}" for b in blocks[:PREVIEW_BLOCK_LIMIT])})
+                # 断点按原始段保存，预览单独合并，避免改变增量日志的段数和续转位置。
+                preview = _dedupe_adjacent_blocks(blocks, limit=PREVIEW_BLOCK_LIMIT + 1)
+                if preview:
+                    t_post({"type": "preview", "message": _preview_text(preview[:PREVIEW_BLOCK_LIMIT])})
                 journal = CheckpointJournal(partial_srt) if checkpoint_enabled else None
                 saved_count = 0
                 for seg in segments:
@@ -549,32 +550,20 @@ class Transcriber:
                     t_post({"type": "progress", "percent": min(pct_inner, 100), "stage": "转写中",
                             "detail": f"{len(blocks)} 段 | {time_info} | {detected_lang}",
                             "generated": idx, "total": total})
-                    if len(blocks) <= PREVIEW_BLOCK_LIMIT:
-                        # 标准 SRT 块结构（序号/时间/文本），供预览表格解析
-                        t_post({"type": "preview_append",
-                                "message": f"{block.index}\n{block.timing}\n{block.text}"})
+                    if len(preview) <= PREVIEW_BLOCK_LIMIT:
+                        if _append_or_merge(preview, block):
+                            # 已显示的末行时间变化，沿用整页刷新事件，避免追加重复行。
+                            t_post({"type": "preview", "message": _preview_text(preview)})
+                        elif len(preview) <= PREVIEW_BLOCK_LIMIT:
+                            t_post({"type": "preview_append", "message": _preview_text(preview[-1:])})
                     # ── 定期写入断点文件 ──
                     if journal is not None and len(blocks) % checkpoint_interval == 0:
                         saved_count = self._checkpoint_segments(journal, blocks, saved_count)
                 if checkpoint and checkpoint():
                     raise RuntimeError("用户停止")
-                sanitize_blocks(blocks)
-                blocks = split_long_blocks(blocks)
-                # split 可能在强制切分路径上再生空块，再净化一次
-                sanitize_blocks(blocks)
-                # Whisper 对循环/重复音频会连续输出相同文本，合并相邻重复块
-                blocks = _dedupe_adjacent_blocks(blocks)
-                Transcriber._write_partial_srt(source_srt, blocks)
-                # 构建 SRT 完整预览（跳过空文本，避免预览/保存出现空时间轴）
-                preview_lines = []
-                for b in blocks:
-                    if not b.text.strip():
-                        continue
-                    preview_lines.append(str(b.index))
-                    preview_lines.append(b.timing)
-                    preview_lines.append(b.text)
-                    preview_lines.append("")
-                t_post({"type": "preview", "message": "\n".join(preview_lines)})
+                finished = _finalize_transcript(blocks)
+                Transcriber._write_partial_srt(source_srt, finished)
+                t_post({"type": "preview", "message": _preview_text(finished)})
                 # ── 转写完成，清理断点文件 ──
                 if journal is not None:
                     try:
@@ -584,8 +573,8 @@ class Transcriber:
                     except OSError as error:
                         logger.warning("转写断点清理失败: %s", error)
                 t_post({"type": "progress", "percent": 100, "stage": "转写完成",
-                        "detail": f"转写完成：{len(blocks)} 段字幕（{detected_lang}）"})
-                t_post({"type": "log", "message": f"转写完成：{len(blocks)} 段字幕（{detected_lang}）", "level": "INFO"})
+                        "detail": f"转写完成：{len(finished)} 段字幕（{detected_lang}）"})
+                t_post({"type": "log", "message": f"转写完成：{len(finished)} 段字幕（{detected_lang}）", "level": "INFO"})
                 return source_srt, detected_lang
             except Exception:
                 if blocks:
@@ -657,24 +646,64 @@ class Transcriber:
         return 0.0
 
 
-# ── 后处理：拆分超长字幕块 ──
+# ── 转写预览和字幕后处理 ──
 
 MAX_BLOCK_DURATION = 15.0  # 单条字幕最大时长（秒）
+DUPLICATE_GAP_MS = 500
 
 
-def _dedupe_adjacent_blocks(blocks: List[SubtitleBlock]) -> List[SubtitleBlock]:
-    """合并相邻文本完全相同的块（Whisper 对循环语音会连续输出相同 segment）。"""
+def _preview_text(blocks: List[SubtitleBlock]) -> str:
+    return "\n\n".join(f"{b.index}\n{b.timing}\n{b.text}" for b in blocks)
+
+
+def _is_duplicate(previous: SubtitleBlock, current: SubtitleBlock) -> bool:
+    """按 SRT 毫秒精度比较，允许重叠，但不跨越乱序的起点。"""
+    return (previous.text.strip() == current.text.strip()
+            and previous.start <= current.start
+            and round(current.start * 1000) - round(previous.end * 1000) <= DUPLICATE_GAP_MS)
+
+
+def _append_or_merge(result: List[SubtitleBlock], block: SubtitleBlock) -> bool:
+    """向独立的字幕列表追加一段，合并到末行时返回 True。"""
+    if result and _is_duplicate(result[-1], block):
+        result[-1].end = max(result[-1].end, block.end)
+        return True
+    result.append(SubtitleBlock(len(result) + 1, block.start, block.end, block.text.strip()))
+    return False
+
+
+def _dedupe_adjacent_blocks(blocks: List[SubtitleBlock], *,
+                            limit: Optional[int] = None) -> List[SubtitleBlock]:
+    """合并连续同文段，保留首段起点和最晚终点。"""
     result: List[SubtitleBlock] = []
     for b in blocks:
-        text = b.text.strip()
-        if not text:
-            continue
-        if result and result[-1].text.strip() == text:
-            continue
-        result.append(b)
-    for i, b in enumerate(result, 1):
-        b.index = i
+        if b.text.strip():
+            _append_or_merge(result, b)
+            if limit is not None and len(result) >= limit:
+                break
     return result
+
+
+def _finalize_transcript(blocks: List[SubtitleBlock]) -> List[SubtitleBlock]:
+    """先按原始间隔合并。仅独立段应用常规的最短显示时间和长句切分。"""
+    merged: List[SubtitleBlock] = []
+    repeated: set[int] = set()
+    for block in sorted(blocks, key=lambda b: b.start):
+        if block.text.strip() and _append_or_merge(merged, block):
+            repeated.add(len(merged) - 1)
+
+    for i, block in enumerate(merged):
+        if i not in repeated:
+            block.end = max(block.end, block.start + 0.5)
+    # 先处理重叠和零时长，防止把实际较短的段按未裁剪的时长切开。
+    sanitize_blocks(merged, min_duration=0.001)
+    result: List[SubtitleBlock] = []
+    for i, block in enumerate(merged):
+        if i not in repeated and block.end - block.start > MAX_BLOCK_DURATION:
+            result.extend(_dedupe_adjacent_blocks(split_long_blocks([block])))
+        else:
+            result.append(block)
+    return sanitize_blocks(result, min_duration=0.001)
 
 
 def split_long_blocks(blocks: List[SubtitleBlock], max_duration: float = MAX_BLOCK_DURATION) -> List[SubtitleBlock]:
