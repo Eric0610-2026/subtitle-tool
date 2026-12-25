@@ -362,6 +362,41 @@ class TestDesktopRegressions(unittest.TestCase):
         self.assertEqual(backend.jobs, [active, waiting])
         self.assertTrue(self.events[-1]["stopped"])
 
+    def test_late_batch_events_cannot_complete_or_fail_the_next_batch(self):
+        backend = self.backend
+        one, two = self.root / "one.mp4", self.root / "two.mp4"
+        one.touch()
+        two.touch()
+        backend.add([str(one)])
+        posts = []
+
+        def run_batch(jobs, opts):
+            post = opts["post"]
+            posts.append(post)
+            path = str(jobs[0])
+            post({"type": "file_started", "path": path})
+            if jobs == [one]:
+                backend.add([str(two)])
+            else:
+                posts[0]({"type": "file_completed", "path": path})
+                posts[0]({"type": "error", "message": "stale"})
+                self.assertEqual(backend.jobs, [two])
+            post({"type": "file_completed", "path": path})
+            post({"type": "file_completed", "path": path})
+            post({"type": "done"})
+
+        with patch.object(backend, "launch", side_effect=lambda _kind, run, *args: run(*args)), \
+                patch.object(backend.worker, "start", side_effect=run_batch), \
+                patch.object(backend.worker, "thread", Mock()):
+            backend.start_processing()
+        self.assertEqual(len(posts), 2)
+        self.assertFalse(self.events[-1]["failed"])
+        self.assertEqual(backend.jobs, [])
+        self.assertEqual(sum(e.get("jobs") == [] for e in self.events), 1)
+        posts[-1]({"type": "file_started", "path": str(two)})
+        posts[-1]({"type": "log", "message": "stale"})
+        self.assertEqual(self.events[-1]["type"], "done")
+
     def test_queue_sizes_refresh_on_dispatch_and_readd_only(self):
         backend = self.backend
         paths = [self.root / f"{i}.mp4" for i in range(8)]
@@ -467,6 +502,28 @@ class TestDesktopRegressions(unittest.TestCase):
         self.assertCountEqual(self.backend.jobs, remaining)
         self.backend.add([str(completed)], check_done=False)
         self.assertCountEqual(self.backend.jobs, [*remaining, completed])
+
+    def test_history_does_not_probe_archived_absolute_paths(self):
+        current = self.root / "today.mp4"
+        current.touch()
+        archive = [str(self.root / "offline" / f"{i}.mp4") for i in range(50)]
+        save_json(self.backend.history_path, {
+            "done": archive, "ignored": [archive[0]],
+            "outputs": {p: {"path": p + ".srt"} for p in archive},
+        })
+        resolve = Path.resolve
+
+        def resolve_current(path, *args, **kwargs):
+            self.assertNotEqual(path.parent.name, "offline")
+            return resolve(path, *args, **kwargs)
+
+        with patch.object(Path, "resolve", resolve_current), patch.object(self.backend, "launch") as launch:
+            self.assertEqual(self.backend.add([str(current)])["added"], 1)
+            self.backend.start_processing(retry=True)
+            self.assertEqual(launch.call_args.args[2]["_completed_paths"], set(map(Path, archive)))
+            result = self.backend.remove_history("done", archive[::2])
+            self.assertEqual(result, {"done": archive[1::2], "ignored": [archive[0]]})
+        self.assertEqual(list(load_json(self.backend.history_path)["outputs"]), archive[1::2])
 
     def test_restoring_ignored_file_updates_queue_and_history(self):
         path = self.root / "movie.mp4"

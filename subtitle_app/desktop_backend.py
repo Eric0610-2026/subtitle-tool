@@ -41,6 +41,12 @@ def find_tool(name):
     return srt.find_tool(f"{name}.exe", ROOT) or srt.find_tool(name, ROOT)
 
 
+def _history_paths(values: list[str]) -> set[Path]:
+    """历史写入时已保存完整路径，只有旧版相对路径需要再次解析。"""
+    return {path if path.is_absolute() and ".." not in path.parts else path.resolve()
+            for path in map(Path, values)}
+
+
 class RunResults:
     """一轮任务跨批次累计每个文件的实际处理时间，不计排队和暂停时间。"""
 
@@ -88,12 +94,13 @@ class DesktopBackend:
         self.queue_path = ROOT / "cache" / "desktop_queue.json"
         self.results_path = ROOT / "cache" / "last_results.json"
         saved = srt.load_json(self.queue_path, [])
-        self.jobs = list(dict.fromkeys(Path(path) for path in (saved if isinstance(saved, list) else [])
-                                      if isinstance(path, str) and Path(path).is_absolute()
-                                      and Path(path).suffix.lower() in MEDIA_EXTS))
+        paths = (Path(value) for value in saved if isinstance(value, str) and "\x00" not in value) \
+            if isinstance(saved, list) else ()
+        self.jobs = list(dict.fromkeys(path for path in paths
+                                      if path.is_absolute() and path.suffix.lower() in MEDIA_EXTS))
         self.saved_jobs = tuple(self.jobs)
         self.unchecked: set[Path] = set()
-        self._queue_sizes: dict[Path, str] = {}
+        self._queue_rows: dict[Path, dict] = {}
         self.resume = threading.Condition(self.lock)
         self.hold = False
         self.paused_at = None
@@ -110,7 +117,7 @@ class DesktopBackend:
         old_history = ROOT / ".subtitle_progress.json"
         if old_history.is_file() and not self.history_path.exists():
             srt.save_json(self.history_path, srt.load_json(old_history))
-        self.ignored = {Path(path).resolve() for path in self.history().get("ignored", [])}
+        self.ignored = _history_paths(self.history()["ignored"])
         self.settings = {
             key: getattr(getattr(cfg, group), field)
             for group, fields in SETTING_FIELDS.items() for key, field in fields.items()
@@ -187,26 +194,33 @@ class DesktopBackend:
         return updated
 
     def queue(self):
-        # 只保留当前队列的大小快照，逐项完成时无需重复访问剩余文件。
-        sizes = self._queue_sizes
-        self._queue_sizes = {p: sizes[p] if p in sizes else srt.fmt_file_size(p) for p in self.jobs}
-        return [{"path": str(path), "name": path.name, "size": self._queue_sizes[path],
-                 "audio": path.suffix.lower() in srt.AUDIO_EXTS,
-                 "ignored": path in self.ignored, "active": path in self.batch_paths}
-                for path in self.jobs]
+        # 只缓存当前队列。状态变化时替换整行，避免修改已发布的快照。
+        rows = {}
+        for path in self.jobs:
+            row = self._queue_rows.get(path)
+            ignored, active = path in self.ignored, path in self.batch_paths
+            if row is None:
+                row = {"path": str(path), "name": path.name, "size": srt.fmt_file_size(path),
+                       "audio": path.suffix.lower() in srt.AUDIO_EXTS, "ignored": ignored, "active": active}
+            elif row["ignored"] != ignored or row["active"] != active:
+                row = {**row, "ignored": ignored, "active": active}
+            rows[path] = row
+        self._queue_rows = rows
+        return list(rows.values())
 
     def publish_queue(self):
-        if tuple(self.jobs) != self.saved_jobs:
+        snapshot = tuple(self.jobs)
+        if snapshot != self.saved_jobs:
             try:
-                srt.save_json(self.queue_path, list(map(str, self.jobs)))
-                self.saved_jobs = tuple(self.jobs)
+                srt.save_json(self.queue_path, list(map(str, snapshot)))
+                self.saved_jobs = snapshot
             except OSError as error:
                 self.log(f"保存待处理队列失败：{error}", "WARNING")
         self.emit({"type": "queue", "jobs": self.queue()})
 
     def add(self, paths, check_done=True, files_only=False):
         known = set(self.jobs)
-        done = {Path(path).resolve() for path in self.history()["done"]} if check_done else set()
+        done = _history_paths(self.history()["done"]) if check_done else set()
         counts = {"added": 0, "skipped": 0, "invalid": 0}
         for value in paths:
             path = Path(value)
@@ -242,7 +256,13 @@ class DesktopBackend:
         return {"ok": True, **counts}
 
     def change_queue(self, action, paths):
-        selected = {Path(path) for path in paths}
+        if action == "reorder":
+            order = list(map(Path, paths))
+            if len(order) == len(self.jobs) and set(order) == set(self.jobs):
+                self.jobs = order
+            self.publish_queue()
+            return
+        selected = set(map(Path, paths))
         if action == "unchecked":
             self.unchecked = selected.intersection(self.jobs)
             return
@@ -257,10 +277,6 @@ class DesktopBackend:
                 history = load_history(self.history_path)
                 srt.save_json(self.history_path, {**history, "ignored": sorted(map(str, ignored))})
             self.ignored = ignored
-        elif action == "reorder":
-            order = list(map(Path, paths))
-            if len(order) == len(self.jobs) and set(order) == set(self.jobs):
-                self.jobs = order
         self.publish_queue()
 
     def history(self):
@@ -272,23 +288,24 @@ class DesktopBackend:
         if group not in {"done", "ignored"}:
             raise ValueError("记录类型无效")
         data = load_history(self.history_path)
+        removed = set(paths)
         if group == "done":
-            for path in paths:
+            for path in removed:
                 data["outputs"].pop(path, None)
-        data[group] = [item for item in data[group] if item not in paths]
+        data[group] = [item for item in data[group] if item not in removed]
         srt.save_json(self.history_path, data)
-        self.ignored = {Path(path).resolve() for path in data["ignored"]}
-        self.publish_queue()
+        if group == "ignored":
+            self.ignored = _history_paths(data["ignored"])
+            self.publish_queue()
         return {key: data[key] for key in ("done", "ignored")}
 
     def cache(self, paths=None, clear=False):
         cache = ROOT / CACHE
-        entries = translation.shared_cache_snapshot(cache)
         if clear or paths is not None:
             self.require_idle()
-            translation.remove_shared_cache_entries(entries if clear else paths, cache)
-            entries = translation.shared_cache_snapshot(cache)
-        return list(entries.items())
+            removed = translation.shared_cache_snapshot(cache) if clear else paths
+            translation.remove_shared_cache_entries(removed, cache)
+        return list(translation.shared_cache_snapshot(cache).items())
 
     @staticmethod
     def preview(path, media=False):
@@ -438,7 +455,7 @@ class DesktopBackend:
         self.log(f"{'准备断点重试' if retry else '准备处理'} {len(jobs)} 个文件")
         if retry:
             history = load_history(self.history_path)
-            opts["_completed_paths"] = {Path(path).resolve() for path in history["done"]}
+            opts["_completed_paths"] = _history_paths(history["done"])
             opts["_completed_outputs"] = history["outputs"]
         self.unchecked = excluded
         self.launch("pipeline", self.process, opts)
@@ -449,7 +466,12 @@ class DesktopBackend:
         failures = []
         start = time.time()
         while True:
-            def post(event):
+            # 捕获本轮标记，不能让上一批迟到的回调使用下一批的计数器和路径集合。
+            current_batch = object()
+
+            def post(event, batch=current_batch):
+                if batch is not current_batch:
+                    return
                 kind = event["type"]
                 pending_pause = self.pause
                 if pending_pause and time.monotonic() >= pending_pause[0] + 3600:
@@ -469,12 +491,13 @@ class DesktopBackend:
                 elif kind == "file_completed":
                     path = Path(event["path"])
                     with self.lock:
-                        if path not in self.batch_paths:
+                        if batch is not current_batch or path not in self.batch_paths:
                             return
                         if event.get("skipped"):
                             self.results.output(event["output"])
                         self.results.end("跳过" if event.get("skipped") else "成功")
-                        self.jobs = [job for job in self.jobs if job != path]
+                        self.jobs.remove(path)
+                        self.unchecked.discard(path)
                         self.batch_paths.remove(path)
                         self.publish_queue()
                 elif kind == "pause_before_embed":
@@ -505,12 +528,13 @@ class DesktopBackend:
                 self.batch_paths = set(jobs)
                 seen.update(self.batch_paths)
                 for path in jobs:
-                    self._queue_sizes.pop(path, None)
+                    self._queue_rows.pop(path, None)
                 self.publish_queue()
                 self.emit({"type": "batch", "total": len(jobs), "first": len(seen) == len(jobs)})
                 self.worker.start(jobs, {**opts, "post": post})
             self.worker.thread.join()
             with self.lock:
+                current_batch = None
                 self.clear_pause()
                 if self.worker.stop_requested:
                     break

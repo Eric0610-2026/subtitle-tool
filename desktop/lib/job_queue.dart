@@ -330,12 +330,26 @@ class _QueueTileState extends State<_QueueTile> {
     final state = widget.state;
     final ignored = job['ignored'] == true;
     final active = job['active'] == true;
+    final audio = job['audio'] == true;
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final size = (job['size'] as String? ?? '').replaceAll('[', '').replaceAll(']', '');
+    final details = [audio ? '音频' : '视频', if (size.isNotEmpty) size].join(' · ');
+    final status = ignored
+        ? '已忽略'
+        : state.hold == 'paused'
+        ? '已暂停'
+        : '处理中';
     return ListTile(
       dense: true,
       selected: _selected,
-      selectedTileColor: Theme.of(context).colorScheme.secondaryContainer,
+      shape: Border(bottom: BorderSide(color: colors.outlineVariant.withValues(alpha: .35))),
+      selectedColor: colors.onSurface,
+      selectedTileColor: colors.primary.withValues(alpha: active ? .11 : .045),
+      textColor: ignored ? colors.onSurfaceVariant : colors.onSurface,
       leading: Checkbox(
         value: _selected,
+        semanticLabel: job['name'].toString(),
         onChanged: state.ready ? (value) => queue.setSelected(path, value!) : null,
       ),
       contentPadding: const EdgeInsets.symmetric(horizontal: 7),
@@ -344,22 +358,47 @@ class _QueueTileState extends State<_QueueTile> {
         child: Text(
           job['name'].toString(),
           overflow: TextOverflow.ellipsis,
-          style: TextStyle(decoration: ignored ? TextDecoration.lineThrough : null),
+          maxLines: 1,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            decoration: ignored ? TextDecoration.lineThrough : null,
+            color: ignored ? colors.onSurfaceVariant : colors.onSurface,
+          ),
         ),
       ),
-      subtitle: Text(
-        active
-            ? '处理中'
-            : ignored
-            ? '已忽略'
-            : "${job['audio'] == true ? '音频' : '视频'} · ${job['size']}",
+      subtitle: Row(
+        children: [
+          Icon(
+            audio ? Icons.audiotrack_rounded : Icons.movie_outlined,
+            size: 14,
+            color: colors.onSurfaceVariant,
+          ),
+          const SizedBox(width: 5),
+          Flexible(
+            child: Text(
+              details,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(color: colors.onSurfaceVariant),
+            ),
+          ),
+          if (ignored || active) ...[
+            const SizedBox(width: 12),
+            Text(
+              status,
+              style: theme.textTheme.labelMedium?.copyWith(
+                color: ignored ? colors.onSurfaceVariant : colors.primary,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ],
       ),
       trailing: ReorderableDragStartListener(
         index: widget.index,
         enabled: state.ready && queue.paths.contains(path),
-        child: const Padding(
-          padding: EdgeInsets.all(7),
-          child: Icon(Icons.drag_handle, size: 18),
+        child: Padding(
+          padding: const EdgeInsets.all(7),
+          child: Icon(Icons.drag_handle, size: 18, color: colors.onSurfaceVariant),
         ),
       ),
       onTap: !state.ready
