@@ -14,12 +14,13 @@ import urllib.error
 import urllib.request
 import uuid
 import concurrent.futures
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
-from itertools import takewhile
+from itertools import islice, takewhile, zip_longest
 from pathlib import Path
 from threading import Event, Lock
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -56,10 +57,9 @@ def _get_shared_cache(cache_path: Path) -> Dict[str, str]:
 
 def shared_cache_snapshot(cache_path: Optional[Path] = None) -> Dict[str, str]:
     """当前共享缓存的快照（缓存管理对话框展示/落盘用）。"""
-    if cache_path is not None:
-        _get_shared_cache(cache_path)
+    cache = _get_shared_cache(cache_path) if cache_path is not None else _shared_cache
     with _shared_cache_lock:
-        return dict(_shared_cache)
+        return dict(cache)
 
 
 def remove_shared_cache_entries(keys, cache_path: Optional[Path] = None) -> int:
@@ -68,16 +68,17 @@ def remove_shared_cache_entries(keys, cache_path: Optional[Path] = None) -> int:
     必须就地修改内存 dict：已创建的 client 都持有同一对象的引用，
     若整体重新赋值，它们的写入会落回旧 dict，被删条目在下次写盘时复活。
     """
-    if cache_path is not None:
-        _get_shared_cache(cache_path)
-    removed = 0
+    cache = _get_shared_cache(cache_path) if cache_path is not None else _shared_cache
     with _shared_cache_lock:
-        for k in keys:
-            if _shared_cache.pop(k, None) is not None:
-                removed += 1
+        removed = set(keys).intersection(cache)
+        if not removed:
+            return 0
         if cache_path is not None:
-            save_json(cache_path, _shared_cache)
-    return removed
+            # 写盘失败时，所有仍持有同一字典的客户端也应看到原有条目和顺序。
+            save_json(cache_path, {k: v for k, v in cache.items() if k not in removed})
+        for key in removed:
+            del cache[key]
+    return len(removed)
 
 
 # ── 常量（从 config.json 读取）──
@@ -305,9 +306,12 @@ def _valid_translation(source: str, translated: Optional[str], target_lang: str,
         return False
 
     def content(text):
-        return "".join(c.casefold() for c in text
-                       if not c.isspace() and not unicodedata.category(c).startswith("P"))
-    if content(source) == content(translated):
+        for char in text:
+            if not char.isspace() and not unicodedata.category(char).startswith("P"):
+                yield from char.casefold()
+
+    # 异语种译文通常首字就不同，不必为每个缓存命中构造两份规范化全文。
+    if source == translated or all(a == b for a, b in zip_longest(content(source), content(translated))):
         return False
     if not target_lang.startswith("zh"):
         return True
@@ -552,6 +556,20 @@ class TranslationClient:
                 self.post_ui({"type": "log", "level": "INFO",
                               "message": f"断点续翻：已恢复 {len(sent_trans)}/{len(flat)} 句"})
 
+        # 在一次规划中复用最近的整句命中，不跨文件保留原文或跳过断点校验。
+        @lru_cache(maxsize=512)
+        def lookup(sent: str) -> Optional[tuple[str, str]]:
+            key = sentence_cache_key(sent, self._cache_model, is_bilingual, self.target_lang)
+            cached = self.cache.get(key)
+            if cached is not None and _valid_translation(
+                    sent, cached, self.target_lang, self.name_translations):
+                return key, cached.strip()
+            if key in self.cache:
+                with self._cache_lock:
+                    if self.cache.get(key) == cached:
+                        self.cache.pop(key, None)
+            return None
+
         pending: Dict[str, List[int]] = {}
         for gsid, _, sent in flat:
             # 仅整句恰好为人名时直接使用指定译法；短日文名字不能做裸子串替换，
@@ -562,19 +580,14 @@ class TranslationClient:
                 continue
             if gsid in sent_trans:
                 continue
-            key = sentence_cache_key(sent, self._cache_model, is_bilingual, self.target_lang)
-            cached = self.cache.get(key)
-            if _valid_translation(sent, cached, self.target_lang, self.name_translations):
-                sent_trans[gsid] = cached.strip()
+            hit = lookup(sent)
+            if hit:
+                key, sent_trans[gsid] = hit
                 with self._cache_lock:
                     if key in self.cache:
                         # 触碰一次（重新插入移到末尾=最近使用端），淘汰时才按 LRU 而非插入序
                         self.cache[key] = self.cache.pop(key)
             else:
-                # 空缓存 / 无效缓存：重新翻译
-                if key in self.cache:
-                    with self._cache_lock:
-                        self.cache.pop(key, None)
                 sent_trans[gsid] = ""
                 pending.setdefault(sent, []).append(gsid)
 
@@ -636,12 +649,13 @@ class TranslationClient:
 
     def _translate_batches(self, plan: _TranslationPlan, concurrency: int,
                            publish_preview: Callable[[int], None]) -> None:
-        texts = list(plan.pending)
-        size = len(texts) if self.send_all else self.batch_size
-        total = (len(texts) + size - 1) // size
+        texts = iter(plan.pending)
+        size = len(plan.pending) if self.send_all else self.batch_size
+        total = (len(plan.pending) + size - 1) // size
         gates: Dict[int, concurrent.futures.Future] = {}
-        futures = []
+        inflight = deque()
         unavailable = Event()
+        cancelled = Event()
         stop_check = self._stop_check
 
         def run_batch(batch, dependencies, first_id):
@@ -650,6 +664,8 @@ class TranslationClient:
             # 只等待本段前一批。其他段可以并行，已回填的重复句仍按位置读取。
             for previous in dependencies:
                 previous.result()
+            if cancelled.is_set():
+                raise TranslationStopped()
             if unavailable.is_set():
                 raise ApiUnavailableError("本地翻译服务不可用")
             try:
@@ -660,28 +676,36 @@ class TranslationClient:
             applied = _apply_batch_translations(
                 batch, translations, plan.pending, plan.translated, self.cache,
                 self._cache_lock, self._cache_model, plan.is_bilingual,
-                self.target_lang, self.name_translations, dirty=plan.dirty if plan.state_path else None)
+                self.target_lang, self.name_translations, dirty=plan.dirty if plan.state_path else None,
+                cancelled=cancelled)
             return sum(1 for _, text in applied if text)
 
         self.post_ui({"type": "log", "level": "INFO",
-                      "message": f"开始提交翻译批次：共 {total} 批（{len(texts)} 句）"})
+                      "message": f"开始提交翻译批次：共 {total} 批（{len(plan.pending)} 句）"})
         with _executor_scope(concurrency) as executor:
             try:
-                for offset in range(0, len(texts), size):
-                    if stop_check and stop_check():
-                        raise TranslationStopped()
-                    batch = texts[offset:offset + size]
-                    first_id = plan.pending[batch[0]][0]
-                    paragraphs = {plan.paragraphs[i] for text in batch for i in plan.pending[text]}
-                    dependencies = {gates[p] for p in paragraphs if p in gates}
-                    future = executor.submit(run_batch, batch, dependencies, first_id)
-                    for p in paragraphs:
-                        gates[p] = future
-                    futures.append((future, first_id))
-
+                # 只提交当前并发窗口。按原文顺序收取结果，先处理停止、熔断和断点再补位。
                 consecutive_empty = 0
-                for number, (future, first_id) in enumerate(futures, 1):
+                for number in range(1, total + 1):
+                    while len(inflight) < min(concurrency, total - number + 1):
+                        if stop_check and stop_check():
+                            raise TranslationStopped()
+                        batch = list(islice(texts, size))
+                        first_id = plan.pending[batch[0]][0]
+                        paragraphs = ({plan.paragraphs[i] for text in batch for i in plan.pending[text]}
+                                      if concurrency > 1 else ())
+                        dependencies = {gates[p] for p in paragraphs if p in gates}
+                        future = executor.submit(run_batch, batch, dependencies, first_id)
+                        for p in paragraphs:
+                            gates[p] = future
+                        inflight.append((future, first_id, paragraphs))
+
+                    future, first_id, paragraphs = inflight[0]
                     count = self._wait_for_batch(future, number, total, len(plan.blocks))
+                    inflight.popleft()
+                    for p in paragraphs:
+                        if gates[p] is future:
+                            del gates[p]
                     consecutive_empty = 0 if count else consecutive_empty + 1
                     if consecutive_empty >= MAX_EMPTY_BATCHES:
                         self.post_ui({
@@ -702,21 +726,29 @@ class TranslationClient:
                         "total": len(plan.blocks), "cache": len(self.cache),
                     })
             except Exception:
-                for future, _ in futures:
+                cancelled.set()
+                for future, _, _ in inflight:
                     future.cancel()
                 raise
 
     def _wait_for_batch(self, future: concurrent.futures.Future, number: int,
                         total: int, block_count: int) -> int:
+        # 停止检查与进度心跳分开，避免慢请求使停止按钮等待 15 秒。
+        timeout = 0.25 if self._stop_check else 15
+        next_report = time.monotonic() + 15
         while True:
             if self._stop_check and self._stop_check():
                 raise TranslationStopped()
             try:
-                return future.result(timeout=15)
+                return future.result(timeout=timeout)
             except concurrent.futures.TimeoutError:
                 if future.done():
                     # 超时也可能是任务本身的异常，已完成的任务不能无限轮询。
                     return future.result()
+                now = time.monotonic()
+                if now < next_report:
+                    continue
+                next_report = now + 15
                 self.post_ui({
                     "type": "progress", "percent": (number - 1) / total * 95,
                     "stage": "翻译",
@@ -996,7 +1028,7 @@ class TranslationClient:
                 # LRU 裁剪：命中即触碰（重新插入移到末尾），dict 头部即最久未用；
                 # 超额时裁掉一半最久未用的，保留高频句（旧 FIFO 会误裁高频但早插入的句子）
                 excess = len(self.cache) - MAX_CACHE_ENTRIES // 2
-                keys_to_remove = list(self.cache.keys())[:excess]
+                keys_to_remove = list(islice(self.cache, excess))
                 for k in keys_to_remove:
                     del self.cache[k]
             save_json(self.cache_path, self.cache)
@@ -1121,6 +1153,7 @@ def _apply_batch_translations(
     target_lang: str = "zh",
     name_translations: Optional[Dict[str, str]] = None,
     *, dirty: Optional[set[int]] = None,
+    cancelled: Optional[Event] = None,
 ) -> List[Tuple[str, str]]:
     """把一批 API 结果写回 sent_trans / cache。
 
@@ -1176,6 +1209,8 @@ def _apply_batch_translations(
         # sent_trans 与 cache 同锁保护：主线程保存断点时会迭代 sent_trans，
         # worker 并发写入必须持同一把锁，否则迭代侧抛 "dictionary changed size"
         with cache_lock:
+            if cancelled is not None and cancelled.is_set():
+                return applied
             cache[key] = zh
             for gsid in t2g.get(orig_text, []):
                 # 不覆盖已有更好结果

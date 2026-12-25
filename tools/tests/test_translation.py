@@ -552,6 +552,9 @@ class TestApplyBatchTranslations(unittest.TestCase):
             ("ミクが来た", "ミク来了", {}, True),
             ("ゆうなが来た", "ゆうな来了", {"ゆうな": "ゆうな"}, True),
             ("Hello", "你好", {}, True),
+            ("Straße", " STRASSE。", {}, False),
+            ("a b?", "A，B", {}, False),
+            ("Hello", "Hello 你好", {}, True),
         ]
         for source, target, names, expected in cases:
             with self.subTest(target=target):
@@ -779,11 +782,54 @@ class TestStopAndBreaker(unittest.TestCase):
                 with self.assertRaises(TranslationStopped):
                     c.translate_blocks(self._blocks(1), "en", True,
                                        state_path=state_path, stop_check=stop.is_set)
-            future.result.assert_called_once_with(timeout=15)
+            future.result.assert_called_once_with(timeout=0.25)
             future.cancel.assert_called_once()
             state = load_json(state_path, {})
             self.assertEqual(state["target_lang"], "zh")
             self.assertEqual(state["originals"], {"0": "T1"})
+
+    def test_first_batch_wait_does_not_queue_the_whole_file(self):
+        from subtitle_app.translation import TranslationStopped
+        with tempfile.TemporaryDirectory() as d:
+            for concurrency in (1, 3):
+                with self.subTest(concurrency=concurrency):
+                    client = self._client(d, batch_size=1)
+                    executor = MagicMock()
+                    with patch("subtitle_app.translation._executor_scope") as scope, \
+                            patch.object(client, "_wait_for_batch", side_effect=TranslationStopped):
+                        scope.return_value.__enter__.return_value = executor
+                        with self.assertRaises(TranslationStopped):
+                            client.translate_blocks(self._blocks(100), "en", True,
+                                                    translation_concurrency=concurrency)
+                    self.assertEqual(executor.submit.call_count, concurrency)
+                    self.assertEqual(executor.submit.return_value.cancel.call_count, concurrency)
+
+    def test_cancelled_request_cannot_repopulate_cache_after_return(self):
+        from subtitle_app.translation import TranslationStopped
+        started, release = threading.Event(), threading.Event()
+        with tempfile.TemporaryDirectory() as d:
+            client = self._client(d, batch_size=1)
+            executor = ThreadPoolExecutor(max_workers=1)
+
+            def request(*_):
+                started.set()
+                release.wait(5)
+                return [{"id": 1, "zh": "迟到的翻译"}]
+
+            def stop_during_request(*_):
+                self.assertTrue(started.wait(3))
+                raise TranslationStopped()
+
+            client._translate_batch = request
+            try:
+                with patch("subtitle_app.translation.ThreadPoolExecutor", return_value=executor), \
+                        patch.object(client, "_wait_for_batch", side_effect=stop_during_request):
+                    with self.assertRaises(TranslationStopped):
+                        client.translate_blocks(self._blocks(2), "en", True)
+            finally:
+                release.set()
+                executor.shutdown(wait=True)
+            self.assertEqual(client.cache, {})
 
     def test_empty_batches_trip_breaker(self):
         """连续多批 0 有效译文（全部拒译）→ 空批熔断中止，不再逐句补翻"""
@@ -808,8 +854,8 @@ class TestStopAndBreaker(unittest.TestCase):
             finally:
                 release.set()
             self.assertIn("无有效译文", str(ctx.exception))
-            # 串行执行时第 3 批完成后即熔断；第 4 批若已被 worker 取走属于在途，最多 4 批
-            self.assertLessEqual(len(calls), 4)
+            # 串行时先处理结果再提交下一批，不能在熔断后发出第 4 个请求。
+            self.assertEqual(len(calls), 3)
 
     def test_breaker_does_not_wait_for_inflight_batch(self):
         """熔断/停止后不等待在途批次：死 API 场景下中止应立即返回。
@@ -979,6 +1025,21 @@ class TestCacheLRU(unittest.TestCase):
         return TranslationClient(
                                  Path(d) / "cache.json", lambda *a: None, **kw)
 
+    def test_repeated_lines_reuse_validation_but_refresh_cache_order(self):
+        import subtitle_app.translation as tr
+        with tempfile.TemporaryDirectory() as d:
+            c = self._client(d)
+            keys = [tr.sentence_cache_key(text, c._cache_model, True) for text in ("Hi", "Bye")]
+            c.cache.update(zip(keys, ("你好", "再见")))
+            lines = ["Hi", "Need translation", "Bye", "Hi", "Need translation"]
+            blocks = [SubtitleBlock(i, i, i + 1, text) for i, text in enumerate(lines)]
+            with patch.object(tr, "_valid_translation", wraps=tr._valid_translation) as check:
+                plan = c._prepare_translation(blocks, True, None)
+            self.assertEqual(plan.pending, {"Need translation": [1, 4]})
+            self.assertEqual(plan.translated, {0: "你好", 1: "", 2: "再见", 3: "你好", 4: ""})
+            self.assertEqual(list(c.cache), keys[::-1])
+            self.assertEqual([call.args[0] for call in check.call_args_list if call.args[1]], ["Hi", "Bye"])
+
     def test_touch_moves_key_to_end_and_eviction_keeps_recent(self):
         import subtitle_app.translation as tr
         with tempfile.TemporaryDirectory() as d:
@@ -995,6 +1056,21 @@ class TestCacheLRU(unittest.TestCase):
 
 class TestSharedCacheManagement(unittest.TestCase):
     """缓存管理 API：就地清空/删除，已创建的 client 同步可见"""
+
+    def test_remove_failure_does_not_change_active_cache(self):
+        from subtitle_app.translation import remove_shared_cache_entries, shared_cache_snapshot
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cache.json"
+            client = TranslationClient(path, lambda *a: None)
+            client.cache.update({"first": "一", "second": "二"})
+            client._save_cache()
+            before = path.read_bytes()
+            with patch("subtitle_app.translation.save_json", side_effect=PermissionError("locked")):
+                with self.assertRaises(PermissionError):
+                    remove_shared_cache_entries(["first"], path)
+            self.assertEqual(list(client.cache), ["first", "second"])
+            self.assertEqual(client.cache, shared_cache_snapshot(path))
+            self.assertEqual(path.read_bytes(), before)
 
     def test_clear_and_remove_shared_cache(self):
         from subtitle_app.translation import (
