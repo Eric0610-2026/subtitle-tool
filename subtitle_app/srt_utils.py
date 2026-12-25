@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from .config import cfg
 
@@ -121,21 +121,27 @@ def seconds_to_srt_time(sec: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
-def srt_time_to_seconds(t_str: str) -> float:
-    m = re.match(r"(\d+):(\d{1,2}):(\d{1,2})[,.](\d{1,3})", t_str.strip())
-    if not m:
-        return 0.0
-    if len(m.group(1)) > 9:
+_SRT_TIME = r"\d+:\d{1,2}:\d{1,2}[,.]\d{1,3}"
+_SRT_TIME_RE = re.compile(_SRT_TIME)
+
+
+def _timestamp_ms(value: str) -> int:
+    """调用方已按 _SRT_TIME 匹配，无需对两个端点重复执行正则。"""
+    clock, fraction = value.replace(".", ",").split(",")
+    hours, minutes, seconds = clock.split(":")
+    if len(hours) > 9:
         raise ValueError("字幕时间戳小时字段过长")
-    h, mi, s = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    ms_str = m.group(4).ljust(3, '0')[:3]
-    ms = int(ms_str)
-    return h * 3600 + mi * 60 + s + ms / 1000
+    return ((int(hours) * 60 + int(minutes)) * 60 + int(seconds)) * 1000 + int(fraction.ljust(3, "0"))
+
+
+def srt_time_to_seconds(t_str: str) -> float:
+    match = _SRT_TIME_RE.match(t_str.strip())
+    return _timestamp_ms(match[0]) / 1000 if match else 0.0
 
 
 # 时间轴行：HH:MM:SS,mmm --> HH:MM:SS,mmm
 SRT_TIMING_LINE_RE = re.compile(
-    r"(\d+:\d{1,2}:\d{1,2}[,.]\d{1,3})\s*-->\s*(\d+:\d{1,2}:\d{1,2}[,.]\d{1,3})")
+    rf"(?<![^\r\n])([ \t]*)({_SRT_TIME})[ \t]*-->[ \t]*({_SRT_TIME})")
 
 
 def shift_srt_timestamps(text: str, offset: float) -> str:
@@ -144,9 +150,9 @@ def shift_srt_timestamps(text: str, offset: float) -> str:
     预览区时间偏移与编辑对话框共用，避免两份正则+平移逻辑漂移。
     """
     def _shift(m):
-        start = max(0.0, srt_time_to_seconds(m.group(1)) + offset)
-        end = max(0.0, srt_time_to_seconds(m.group(2)) + offset)
-        return f"{seconds_to_srt_time(start)} --> {seconds_to_srt_time(end)}"
+        start = _timestamp_ms(m[2]) / 1000 + offset
+        end = _timestamp_ms(m[3]) / 1000 + offset
+        return f"{m[1]}{seconds_to_srt_time(start)} --> {seconds_to_srt_time(end)}"
 
     return SRT_TIMING_LINE_RE.sub(_shift, text)
 
@@ -210,19 +216,15 @@ def save_json(path: Path, data: Any) -> None:
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         # Windows 并发场景下目标文件可能被其它线程瞬时占用（replace 期间出现
         # 共享冲突抛 PermissionError），短暂重试即可恢复，属于常态抖动而非故障
-        last_err: Optional[OSError] = None
         for attempt in range(5):
             try:
                 tmp.replace(path)
-                last_err = None
-                break
-            except OSError as e:
-                last_err = e
+                return
+            except OSError:
+                # 临时文件与目标同目录。替换失败时禁止原地复制，避免截断旧配置或队列。
+                if attempt == 4:
+                    raise
                 time.sleep(0.01 * (attempt + 1))
-        if last_err is not None:
-            # 跨文件系统 / 重试耗尽回退：复制后删除临时文件
-            shutil.copy2(str(tmp), str(path))
-            tmp.unlink(missing_ok=True)
     except Exception as e:
         logger.error("保存 JSON 失败 %s: %s", path, e)
         try:
@@ -255,10 +257,20 @@ class SubtitleBlock:
 # - 使用宽松的行分割策略
 SRT_BLOCK_RE = re.compile(
     r"^(?:(\d+)[ \t]*\n)?[ \t]*"
-    r"(\d+:\d{1,2}:\d{1,2}[,.]\d{1,3})[ \t]*-->[ \t]*"
-    r"(\d+:\d{1,2}:\d{1,2}[,.]\d{1,3})[^\n]*(?:\n|$)",
+    rf"({_SRT_TIME})[ \t]*-->[ \t]*({_SRT_TIME})[^\n]*(?:\n|$)",
     re.MULTILINE,
 )
+
+
+def _cue_ranges(text: str) -> Iterator[tuple[re.Match, int]]:
+    """逐段给出时间轴匹配和正文终点，只保留相邻两个匹配。"""
+    previous = None
+    for match in SRT_BLOCK_RE.finditer(text):
+        if previous:
+            yield previous, match.start()
+        previous = match
+    if previous:
+        yield previous, len(text)
 
 
 def split_srt_blocks(text: str) -> List[str]:
@@ -283,29 +295,28 @@ def check_subtitle_quality(
     blocks: List[str], fallback_blocks: set[Tuple[str, str]], paired_preview: bool = False,
 ) -> List[Tuple[int, str, str, List[str]]]:
     """检查全文，返回问题的块位置、字幕编号、时间轴和提示；不修改原字幕。"""
-    issues: Dict[int, Tuple[str, str, List[str]]] = {}
+    issues: Dict[int, List[str]] = {}
     intervals = []
     previous = None
     for row, block in enumerate(blocks):
         match = SRT_BLOCK_RE.match(block)
         if not match:
             continue
-        number = match.group(1) or str(row + 1)
-        timing = f"{match.group(2)} --> {match.group(3)}"
         messages: List[str] = []
-        issues[row] = (number, timing, messages)
         text = block[match.end():].strip()
-        if (match.group(1) or "", text) in fallback_blocks:
+        if fallback_blocks and (match[1] or "", text) in fallback_blocks:
             messages.append("此字幕段含未译句（保留原文）")
         try:
-            start_ms = round(srt_time_to_seconds(match.group(2)) * 1000)
-            end_ms = round(srt_time_to_seconds(match.group(3)) * 1000)
+            start_ms = _timestamp_ms(match[2])
+            end_ms = _timestamp_ms(match[3])
         except ValueError:
             messages.append("无效时间戳")
+            issues[row] = messages
             continue
         duration = (end_ms - start_ms) / 1000
         if duration <= 0:
             messages.append("结束时间不晚于开始时间")
+            issues[row] = messages
             continue
         intervals.append((start_ms, end_ms, row))
         # 比较整段（双语时包含两行），只标记相邻且时间接近的后一个段落。
@@ -320,6 +331,8 @@ def check_subtitle_quality(
             messages.append(f"停留太短（{duration:.2f} 秒）")
         segments = text.split("\n", 1) if paired_preview else (text,)
         for segment in segments:
+            if len(segment) <= 12 * duration:
+                continue
             chars = "".join(segment.split())
             cps = len(chars) / duration
             if cps <= 12:
@@ -328,6 +341,8 @@ def check_subtitle_quality(
             if cps > max_cps:
                 messages.append(f"阅读速度过快（{cps:.1f} 字符/秒，提示线 {max_cps}）")
                 break
+        if messages:
+            issues[row] = messages
 
     latest_end = -1
     latest_row = -1
@@ -339,9 +354,13 @@ def check_subtitle_quality(
         if end_ms > latest_end:
             latest_end, latest_row = end_ms, row
     for row in overlapping:
-        issues[row][2].append("时间轴重叠")
-    return [(row, number, timing, messages)
-            for row, (number, timing, messages) in issues.items() if messages]
+        issues.setdefault(row, []).append("时间轴重叠")
+    # 只为有问题的字幕生成展示信息。重叠按时间发现，仍按原文位置返回。
+    result = []
+    for row in sorted(issues):
+        match = SRT_BLOCK_RE.match(blocks[row])
+        result.append((row, match[1] or str(row + 1), f"{match[2]} --> {match[3]}", issues[row]))
+    return result
 
 
 def _read_text_auto(path: Path) -> str:
@@ -387,14 +406,10 @@ def parse_srt(path: Path) -> List[SubtitleBlock]:
 def parse_srt_text(text: str) -> List[SubtitleBlock]:
     text = text.replace('\r\n', '\n').replace('\r', '\n')
     blocks = []
-    idx_counter = 0
-    matches = list(SRT_BLOCK_RE.finditer(text))
-    for position, m in enumerate(matches):
-        idx_counter += 1
-        idx = int(m.group(1)) if m.group(1) else idx_counter
-        start = srt_time_to_seconds(m.group(2))
-        end = srt_time_to_seconds(m.group(3))
-        content_end = matches[position + 1].start() if position + 1 < len(matches) else len(text)
+    for position, (m, content_end) in enumerate(_cue_ranges(text), 1):
+        idx = int(m[1]) if m[1] else position
+        start = _timestamp_ms(m[2]) / 1000
+        end = _timestamp_ms(m[3]) / 1000
         content = text[m.end():content_end].strip()
         blocks.append(SubtitleBlock(index=idx, start=start, end=end, text=content))
     return blocks

@@ -11,7 +11,7 @@ from subtitle_app.srt_utils import (
     SubtitleBlock, parse_srt, parse_srt_text, write_srt, split_sentences,
     sentence_cache_key, to_simplified, has_chinese, safe_stem,
     load_json, save_json, fmt_file_size, find_existing_subtitle,
-    match_video_for_subtitle,
+    match_video_for_subtitle, split_srt_blocks, shift_srt_timestamps,
     wrap_subtitle_text,
     split_bilingual_subtitles, check_subtitle_quality, subtitle_fallback_key, collapse_repeated_letters,
 )
@@ -63,6 +63,25 @@ class TestTimeUtils(unittest.TestCase):
         issues = check_subtitle_quality(blocks, set(), paired_preview=True)
         self.assertEqual([issue[0] for issue in issues], [1])
         self.assertIn("疑似重复字幕", issues[0][3][0])
+
+    def test_long_and_fractional_timestamps_keep_cue_positions(self):
+        source = ("  NOTE\r\n\r\n100:1:2.3 --> 100:1:3,10\r\none\r\n\r\nmore\r\n\r\n"
+                  "9\r\n100:01:03,10 --> 100:01:03.899\r\ntwo")
+        blocks = split_srt_blocks(source)
+        self.assertEqual(len(blocks), 3)
+        self.assertEqual(blocks[0], "NOTE")
+        self.assertTrue(blocks[1].endswith("one\n\nmore"))
+        parsed = parse_srt_text(source)
+        self.assertEqual([(b.index, b.start, b.end) for b in parsed],
+                         [(1, 360062.3, 360063.1), (9, 360063.1, 360063.899)])
+        issues = check_subtitle_quality(blocks, set())
+        self.assertEqual([issue[:2] for issue in issues], [(2, "9")])
+        self.assertEqual(len(issues[0][3]), 1)
+        self.assertIn("停留太短", issues[0][3][0])
+        invalid = ["1\n1234567890:00:00,000 --> 1234567890:00:02,000\nbad"]
+        self.assertEqual(check_subtitle_quality(invalid, set())[0][3], ["无效时间戳"])
+        self.assertEqual(srt_time_to_seconds("invalid"), 0.0)
+        self.assertEqual(srt_time_to_seconds(" 0:1:2.5 position"), 62.5)
 
     def test_time_conversions_and_format(self):
         # 秒 → SRT 时间
@@ -259,6 +278,18 @@ class TestSafeStem(unittest.TestCase):
 
 
 class TestJsonAtomic(unittest.TestCase):
+    def test_failed_replace_keeps_last_complete_json(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "queue.json"
+            save_json(path, ["keep"])
+            with patch.object(Path, "replace", side_effect=PermissionError("locked")) as replace, \
+                    patch("subtitle_app.srt_utils.time.sleep"):
+                with self.assertRaises(PermissionError):
+                    save_json(path, ["new"])
+            self.assertEqual(replace.call_count, 5)
+            self.assertEqual(load_json(path), ["keep"])
+            self.assertEqual(list(Path(d).iterdir()), [path])
+
     def test_save_load_and_missing_default(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "c.json"
@@ -463,7 +494,6 @@ class TestShiftSrtTimestamps(unittest.TestCase):
     """shift_srt_timestamps：时间轴整体平移，其他内容不动"""
 
     def test_shift_positive_negative_and_content_untouched(self):
-        from subtitle_app.srt_utils import shift_srt_timestamps
         srt = (
             "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n"
             "2\n00:01:00,200 --> 00:01:03,000\nWorld\n"
@@ -476,6 +506,13 @@ class TestShiftSrtTimestamps(unittest.TestCase):
         # 负偏移裁到 0
         out = shift_srt_timestamps(srt, -2.0)
         self.assertIn("00:00:00,000 --> 00:00:00,500", out)
+
+    def test_shift_only_changes_timeline_lines(self):
+        caption = "例子 00:00:01,000 --> 00:00:02,000\n00:00:01,000\n--> 00:00:02,000"
+        for newline in ("\n", "\r\n", "\r"):
+            source = f"1{newline}  0:0:1.5 --> 0:0:2,05 X1:20{newline}{caption}"
+            self.assertEqual(shift_srt_timestamps(source, 0.25),
+                             f"1{newline}  00:00:01,750 --> 00:00:02,300 X1:20{newline}{caption}")
 
 
 if __name__ == "__main__":

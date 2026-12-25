@@ -185,7 +185,13 @@ class _PressButtonState extends State<PressButton> {
     final button = widget.filled
         ? FilledButton(onPressed: widget.action, child: label)
         : widget.quiet && pause == null
-        ? TextButton(onPressed: widget.action, child: label)
+        ? TextButton(
+            onPressed: widget.action,
+            style: MediaQuery.textScalerOf(context).scale(14) > 17
+                ? TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 6))
+                : null,
+            child: label,
+          )
         : FilledButton.tonal(
             onPressed: widget.action,
             style: widget.quiet
@@ -390,26 +396,33 @@ class Panel extends StatelessWidget {
       color: theme.colorScheme.surfaceContainerLow,
       elevation: 0,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(19),
-        side: BorderSide(color: theme.colorScheme.outlineVariant.withValues(alpha: .55)),
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(color: theme.colorScheme.outlineVariant.withValues(alpha: .75)),
       ),
       child: Column(
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(15, 8, 10, 8),
+          Container(
+            constraints: const BoxConstraints(minHeight: 50),
+            padding: const EdgeInsets.fromLTRB(15, 5, 10, 5),
             child: Row(
               children: [
                 Text(
                   title,
-                  style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                  style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
                 ),
                 if (hint case final label? when label.isNotEmpty) ...[
                   const SizedBox(width: 7),
                   Expanded(
-                    child: Text(
-                      label,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.labelSmall,
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
                     ),
                   ),
                 ] else
@@ -423,7 +436,7 @@ class Panel extends StatelessWidget {
           if (footer != null) ...[
             const Divider(height: 1),
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
               child: footer,
             ),
           ],
@@ -484,7 +497,7 @@ class _DashboardState extends State<Dashboard> {
   Future<void> _reveal() async {
     final path = state.output;
     if (path == null || !p.isAbsolute(path)) return;
-    final exists = FileSystemEntity.typeSync(path) != FileSystemEntityType.notFound;
+    final exists = await FileSystemEntity.type(path) != FileSystemEntityType.notFound;
     await Process.start(
       'explorer.exe',
       exists ? ['/select,', path] : [p.dirname(path)],
@@ -586,7 +599,12 @@ class _DashboardState extends State<Dashboard> {
                       controller: state.directory,
                       enabled: state.ready,
                       onSubmitted: (_) => unawaited(state.run(_directory)),
-                      decoration: const InputDecoration(hintText: '选择目录，或输入路径后按回车'),
+                      decoration: InputDecoration(
+                        hintText: '选择目录，或输入路径后按回车',
+                        prefixIcon: const Icon(Icons.folder_open_rounded, size: 19),
+                        filled: true,
+                        fillColor: scheme.surfaceContainerLow,
+                      ),
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -619,7 +637,9 @@ class _DashboardState extends State<Dashboard> {
                     ),
                     const SizedBox(height: 12),
                     SizedBox(
-                      height: size.maxHeight < 650 ? 220 : 226,
+                      height:
+                          (size.maxHeight < 650 ? 208 : 222) +
+                          (MediaQuery.textScalerOf(context).scale(14) - 14).clamp(0.0, 7.0) * 4,
                       child: Row(
                         children: [
                           _panel(state.progressUpdates, _progress),
@@ -728,7 +748,7 @@ class _DashboardState extends State<Dashboard> {
     final hover = queue ? _queueHover : _previewHover;
     return DropTarget(
       onDragEntered: (_) {
-        if (state.ready) hover.value = true;
+        if (queue ? state.ready : state.idle) hover.value = true;
       },
       onDragExited: (_) => hover.value = false,
       onDragDone: (details) {
@@ -751,7 +771,7 @@ class _DashboardState extends State<Dashboard> {
           foregroundDecoration: BoxDecoration(
             color: scheme.primary.withValues(alpha: hovered ? .06 : 0),
             border: Border.all(width: 2, color: scheme.primary.withValues(alpha: hovered ? .85 : 0)),
-            borderRadius: BorderRadius.circular(19),
+            borderRadius: BorderRadius.circular(16),
           ),
           child: child,
         ),
@@ -981,6 +1001,7 @@ class _DashboardState extends State<Dashboard> {
                           path: preview.path,
                           paired: preview.paired,
                           file: preview.file,
+                          fallback: preview.fallback,
                         ),
                         animate: true,
                       );
@@ -999,6 +1020,7 @@ class _DashboardState extends State<Dashboard> {
                         PreviewData(
                           text: preview.text,
                           path: path,
+                          file: preview.file,
                           paired: preview.paired,
                           fallback: preview.fallback,
                         ),
@@ -1027,15 +1049,11 @@ class _DashboardState extends State<Dashboard> {
             if (current != null) current,
           ],
         ),
-        child: Chip(
-          key: ValueKey(state.displayStatus),
-          avatar: state.status == '完成' ? const Icon(Icons.check, size: 15) : null,
-          label: Text(state.displayStatus),
-        ),
+        child: _StatusLabel(key: ValueKey(state.displayStatus), text: state.displayStatus),
       ),
     ],
     body: SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(13, 12, 13, 10),
+      padding: const EdgeInsets.fromLTRB(15, 10, 15, 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1049,15 +1067,22 @@ class _DashboardState extends State<Dashboard> {
             },
             animate: state.overall > 0 && !{'有失败', '已停止'}.contains(state.status),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 10),
           _meter(
             state.stage,
             state.stagePercent,
             state.stageDetail,
             animate: state.showStageMotion,
           ),
-          const SizedBox(height: 10),
-          Text(state.counter, style: Theme.of(context).textTheme.labelSmall),
+          const SizedBox(height: 8),
+          if (state.counter.isNotEmpty)
+            Text(
+              state.counter,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
         ],
       ),
     ),
@@ -1068,12 +1093,18 @@ class _DashboardState extends State<Dashboard> {
     children: [
       Row(
         children: [
-          Text(label),
-          const Spacer(),
-          Text('$pct%', style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()])),
+          Expanded(child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis)),
+          Text(
+            '$pct%',
+            style: TextStyle(
+              fontFeatures: const [FontFeature.tabularFigures()],
+              fontWeight: FontWeight.w600,
+              color: Theme.of(context).colorScheme.primary,
+            ),
+          ),
         ],
       ),
-      const SizedBox(height: 6),
+      const SizedBox(height: 5),
       RepaintBoundary(
         child: _ProgressBar(
           key: ValueKey(label),
@@ -1088,7 +1119,8 @@ class _DashboardState extends State<Dashboard> {
           detail,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: Theme.of(context).textTheme.labelSmall,
+          style: Theme.of(context).textTheme.bodySmall
+              ?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
         ),
       ),
     ],
@@ -1123,17 +1155,108 @@ class _DashboardState extends State<Dashboard> {
         itemCount: state.logs.length,
         itemBuilder: (context, index) {
           final entry = state.logs.elementAt(index);
-          final warning = entry['level'] != 'INFO';
-          final style = Theme.of(context).textTheme.bodySmall
-              ?.copyWith(color: warning ? Theme.of(context).colorScheme.error : null);
+          final theme = Theme.of(context);
+          final colors = theme.colorScheme;
+          final (icon, color) = switch (entry['level']) {
+            'ERROR' => (Icons.error_outline_rounded, colors.error),
+            'WARNING' => (
+              Icons.warning_amber_rounded,
+              theme.brightness == Brightness.dark
+                  ? const Color(0xffffc776)
+                  : const Color(0xff905000),
+            ),
+            _ => (null, colors.onSurface),
+          };
           return Padding(
-            padding: const EdgeInsets.symmetric(vertical: 2),
+            key: ObjectKey(entry),
+            padding: const EdgeInsets.symmetric(vertical: 3),
             child: Tooltip(
               message: entry['trace'].toString(),
-              child: SelectableText("${entry['time']}  ${entry['message']}", style: style),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                    width: 21,
+                    child: icon == null
+                        ? null
+                        : Align(
+                            alignment: Alignment.centerLeft,
+                            child: Icon(
+                              icon,
+                              size: 16,
+                              color: color,
+                              semanticLabel: entry['level'] == 'ERROR' ? '错误' : '警告',
+                            ),
+                          ),
+                  ),
+                  Expanded(
+                    child: SelectableText.rich(
+                      TextSpan(
+                        style: theme.textTheme.bodySmall?.copyWith(color: color, height: 1.45),
+                        children: [
+                          TextSpan(
+                            text: "${entry['time']}   ",
+                            style: TextStyle(
+                              color: colors.onSurfaceVariant,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                          TextSpan(text: entry['message'].toString()),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
           );
         },
+      ),
+    );
+  }
+}
+
+class _StatusLabel extends StatelessWidget {
+  const _StatusLabel({super.key, required this.text});
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final error = const {'启动失败', '后端已退出', '有失败'}.contains(text);
+    final icon = switch (text) {
+      '已暂停' || '正在暂停' => Icons.pause_circle_outline_rounded,
+      '已停止' => Icons.stop_circle_outlined,
+      '完成' => Icons.check_circle_outline_rounded,
+      '就绪' => Icons.check_rounded,
+      _ => error ? Icons.error_outline_rounded : Icons.timelapse_rounded,
+    };
+    final color = error
+        ? colors.error
+        : text == '已停止'
+        ? colors.onSurfaceVariant
+        : colors.primary;
+    return SizedBox(
+      height: 40,
+      child: Center(
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: color.withValues(alpha: .10),
+            borderRadius: BorderRadius.circular(9),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, size: 16, color: color),
+                const SizedBox(width: 5),
+                Text(text, style: theme.textTheme.labelMedium?.copyWith(color: color)),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -1146,21 +1269,48 @@ class _SubtitleRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     final style = header
-        ? Theme.of(context).textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w700)
-        : Theme.of(context).textTheme.bodySmall;
-    return Padding(
+        ? theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w700)
+        : theme.textTheme.bodySmall?.copyWith(height: 1.45);
+    final timeStyle = header
+        ? style
+        : style?.copyWith(
+            color: colors.onSurfaceVariant,
+            fontFamily: 'Consolas',
+            fontFeatures: const [FontFeature.tabularFigures()],
+          );
+    final unit = MediaQuery.textScalerOf(context).scale(12).clamp(12.0, 17.0);
+    Widget body(String text) =>
+        header ? Text(text, style: style) : SelectableText(text, style: style);
+    return Container(
+      color: header ? colors.primary.withValues(alpha: .05) : null,
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          SizedBox(width: 30, child: Text(row.$1, style: style)),
-          SizedBox(width: 89, child: Text(row.$2, style: style)),
-          Expanded(child: SelectableText(row.$3, style: style)),
-          if (paired) ...[
-            const SizedBox(width: 9),
-            Expanded(child: SelectableText(row.$4, style: style)),
-          ],
+          SizedBox(
+            width: 2.6 * unit,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.topLeft,
+              child: Text(row.$1, style: timeStyle),
+            ),
+          ),
+          SizedBox(
+            width: 7.6 * unit,
+            child: Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.topLeft,
+                child: Text(row.$2, style: timeStyle, softWrap: false),
+              ),
+            ),
+          ),
+          Expanded(child: body(row.$3)),
+          if (paired) ...[const SizedBox(width: 9), Expanded(child: body(row.$4))],
         ],
       ),
     );
@@ -1208,6 +1358,7 @@ class _ProgressBarState extends State<_ProgressBar> with SingleTickerProviderSta
     animation: _value,
     builder: (_, _) => LinearProgressIndicator(
       value: _value.value,
+      backgroundColor: Theme.of(context).colorScheme.onSurface.withValues(alpha: .09),
       semanticsValue: '${widget.percent}%',
       minHeight: 6,
       borderRadius: BorderRadius.circular(5),
@@ -1230,11 +1381,15 @@ class _Empty extends StatelessWidget {
     child: Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(icon, color: Theme.of(context).colorScheme.primary, size: 28),
+        Icon(icon, color: Theme.of(context).colorScheme.primary, size: 32),
         const SizedBox(height: 9),
         Text(title, style: Theme.of(context).textTheme.titleSmall),
         const SizedBox(height: 6),
-        Text(detail, style: Theme.of(context).textTheme.bodySmall),
+        Text(
+          detail,
+          style: Theme.of(context).textTheme.bodySmall
+              ?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
+        ),
       ],
     ),
   );

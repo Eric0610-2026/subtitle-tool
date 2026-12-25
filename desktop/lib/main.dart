@@ -199,8 +199,10 @@ class DesktopState extends ChangeNotifier
       initial = await client.start();
       settings = object(initial['settings']);
       directory.text = settings['default_video_dir'] as String? ?? '';
-      queue.replace(initial['jobs']);
-      results = object(initial['results']);
+      // The active models own these snapshots. Do not retain the startup lists
+      // after the live queue and the most recent run have changed.
+      queue.replace(initial.remove('jobs'));
+      results = object(initial.remove('results'));
       final size = object(initial['window']);
       await windowManager.setMinimumSize(
         Size(
@@ -726,11 +728,17 @@ class PreviewData {
   void append(String block) {
     if (rows.length >= 100 || block.isEmpty) return;
     (_chunks ??= [if (_text.isNotEmpty) _text]).add(block);
-    rows.addAll(PreviewData(text: block).rows);
+    rows.addAll(PreviewData(text: block).rows.take(100 - rows.length));
   }
 
+  // Keep the accepted timestamp widths and optional index in sync with SRT_BLOCK_RE.
+  static const _time = r'\d+:\d{1,2}:\d{1,2}[,.]\d{1,3}';
   static final _timing = RegExp(
-    r'^(\d+)\s*[\r\n](\d{1,2}:\d{2}:\d{2}[,.]\d{3})[ \t]*-->[ \t]*(\d{1,2}:\d{2}:\d{2}[,.]\d{3})[^\r\n]*\r?\n?',
+    r'^(?:(\d+)[ \t]*(?:\r\n?|\n))?[ \t]*'
+    '($_time)'
+    r'[ \t]*-->[ \t]*'
+    '($_time)'
+    r'[^\r\n]*(?:\r\n?|\n|$)',
     multiLine: true,
   );
 
@@ -751,7 +759,7 @@ class PreviewData {
           }
           final match = _timing.matchAsPrefix(block);
           if (match == null) return _parseSrt();
-          final row = _row(match, block.substring(match.end));
+          final row = _row(match, block.substring(match.end), i);
           cache[i] = (block, row);
           result.add(row);
         }
@@ -769,15 +777,15 @@ class PreviewData {
     return List.generate(math.min(marks.length, 100), (index) {
       final mark = marks[index];
       final end = index + 1 < marks.length ? marks[index + 1].start : source.length;
-      return _row(mark, source.substring(mark.end, end));
+      return _row(mark, source.substring(mark.end, end), index);
     });
   }
 
-  _PreviewRow _row(Match mark, String raw) {
+  _PreviewRow _row(Match mark, String raw, int index) {
     final body = raw.replaceAll('\r\n', '\n').replaceAll('\r', '\n').trim();
     final split = paired ? body.indexOf('\n') : -1;
     return (
-      mark[1]!,
+      mark[1] ?? '${index + 1}',
       '${mark[2]}\n${mark[3]}',
       split < 0 ? body : body.substring(0, split),
       split < 0 ? '' : body.substring(split + 1),
@@ -792,14 +800,15 @@ class SubtitleApp extends StatelessWidget {
   ThemeData _theme(Brightness brightness, String name) {
     final colors = object(object(state.initial['themeOverrides'])[name]);
     Color? parse(String key) => _parseHexColor(colors[key]);
+    final dark = brightness == Brightness.dark;
 
     var scheme =
         ColorScheme.fromSeed(
           seedColor: parse('accent') ?? const Color(0xff326450),
           brightness: brightness,
         ).copyWith(
-          surface: parse('bg'),
-          surfaceContainerLow: parse('card'),
+          surface: parse('bg') ?? (dark ? const Color(0xff111514) : const Color(0xfff3f6f5)),
+          surfaceContainerLow: parse('card') ?? (dark ? const Color(0xff1c2220) : Colors.white),
           onSurface: parse('text'),
           onSurfaceVariant: parse('text_sec'),
           outlineVariant: parse('border'),
@@ -824,10 +833,15 @@ class SubtitleApp extends StatelessWidget {
       useMaterial3: true,
       fontFamily: 'Microsoft YaHei UI',
       visualDensity: VisualDensity.compact,
-      inputDecorationTheme: const InputDecorationTheme(
-        border: OutlineInputBorder(),
+      dividerTheme: DividerThemeData(color: scheme.outlineVariant.withValues(alpha: .55)),
+      inputDecorationTheme: InputDecorationTheme(
+        border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: BorderSide(color: scheme.outlineVariant),
+        ),
         isDense: true,
-        contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
       ),
     );
   }

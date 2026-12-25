@@ -17,6 +17,7 @@ class DialogFrame extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Dialog(
+    backgroundColor: Theme.of(context).colorScheme.surfaceContainerLow,
     insetAnimationDuration: _Motion.duration(context, _Motion.feedback),
     insetAnimationCurve: _Motion.standard,
     insetPadding: const EdgeInsets.all(28),
@@ -608,18 +609,22 @@ class _EditorDialogState extends State<EditorDialog> {
   final _focus = FocusNode();
   final _editorScroll = ScrollController();
   final _pages = <String>[];
+  final _cueCounts = <int, int>{};
   List<dynamic>? _issues;
-  List<dynamic> _fallback = [];
   int _page = 0, _size = 100;
   int _pageDirection = 0;
-  bool _loading = true;
+  bool _working = false;
+  String? _loadError;
+  bool get _disabled => _working || _pages.isEmpty;
 
   @override
   void initState() {
     super.initState();
-    _fallback = widget.source.fallback;
-    unawaited(_analyze(widget.source.text, check: widget.checkOnOpen, rebuild: true));
+    _readSource();
   }
+
+  void _readSource() =>
+      unawaited(_analyze(widget.source.text, check: widget.checkOnOpen, rebuild: true));
 
   @override
   void dispose() {
@@ -638,11 +643,16 @@ class _EditorDialogState extends State<EditorDialog> {
     double? shift,
     int? size,
   }) async {
+    if (_working) return;
+    setState(() {
+      _working = true;
+      _loadError = null;
+    });
     try {
       final result = await state.analyze(
         text,
         fields: [if (rebuild) 'blocks', if (check) 'issues'],
-        fallback: check && shift == null ? _fallback : const [],
+        fallback: check ? widget.source.fallback : const [],
         paired: widget.source.paired,
         offset: shift,
       );
@@ -662,26 +672,36 @@ class _EditorDialogState extends State<EditorDialog> {
           _pages
             ..clear()
             ..addAll(pages);
+          _cueCounts.clear();
+          if (blocks.isNotEmpty) {
+            for (var page = 0; page < pages.length; page++) {
+              _cueCounts[page] = math.min(pageSize, blocks.length - page * pageSize);
+            }
+            if (PreviewData._timing.matchAsPrefix(blocks.first) == null) {
+              _cueCounts[0] = _cueCounts[0]! - 1;
+            }
+          }
           if (_pages.isEmpty) _pages.add(result['text'] as String? ?? text);
           _showPage(index ~/ _size);
         }
-        if (shift != null) _fallback = [];
-        if (check)
-          _issues = array(result['issues']);
-        else if (rebuild)
-          _issues = null;
-        _loading = false;
+        _issues = check ? array(result['issues']) : null;
+        _working = false;
       });
     } catch (error) {
       if (mounted) {
-        setState(() => _loading = false);
-        state.toast(state._errorText(error));
+        final message = state._errorText(error);
+        setState(() {
+          _working = false;
+          if (_pages.isEmpty) _loadError = message;
+        });
+        if (_pages.isNotEmpty) state.toast(message);
       }
     }
   }
 
   void _storePage() {
-    if (_pages.isEmpty) return;
+    if (_pages.isEmpty || _pages[_page] == _editor.text) return;
+    _cueCounts.remove(_page);
     _pages[_page] = _editor.text;
   }
 
@@ -703,6 +723,7 @@ class _EditorDialogState extends State<EditorDialog> {
   }
 
   void _go(int page) {
+    if (_disabled) return;
     _storePage();
     final bounded = page.clamp(0, math.max(0, _pages.length - 1)).toInt();
     setState(() {
@@ -717,46 +738,88 @@ class _EditorDialogState extends State<EditorDialog> {
   }
 
   void _findNext() {
-    final query = _find.text.toLowerCase();
-    if (query.isEmpty || _pages.isEmpty) return;
+    if (_disabled || _find.text.isEmpty) return;
+    final query = RegExp(RegExp.escape(_find.text), caseSensitive: false, unicode: true);
     _storePage();
     final first = _editor.selection.isValid ? _editor.selection.end : 0;
     for (var step = 0; step <= _pages.length; step++) {
       final page = (_page + step) % _pages.length;
-      final index = _pages[page].toLowerCase().indexOf(query, step == 0 ? first : 0);
-      if (index < 0) continue;
+      if (step == _pages.length && first == 0) break;
+      final match = query.allMatches(_pages[page], step == 0 ? first : 0).firstOrNull;
+      if (match == null) continue;
       if (page != _page) _go(page);
-      _select(index, index + query.length);
+      _select(match.start, match.end);
       return;
     }
     state.toast('未找到匹配字幕');
   }
 
   void _jumpIssue(dynamic raw) {
-    final row = array(raw).first as int;
-    _go(row ~/ _size);
-    final match = PreviewData._timing.allMatches(_editor.text).elementAtOrNull(row % _size);
-    if (match != null) _select(match.start, match.end);
+    if (_disabled) return;
+    // Edits can add or remove cues without repaginating. A plain prefix counts
+    // as a separate block in split_srt_blocks, but has no timeline to select.
+    var row = array(raw).first as int;
+    final first = _pages.firstWhere((page) => page.trim().isNotEmpty, orElse: () => '');
+    if (PreviewData._timing.matchAsPrefix(first.trimLeft()) == null) row--;
+    for (var page = 0; page < _pages.length && row >= 0; page++) {
+      final count = _cueCounts.putIfAbsent(
+        page,
+        () => PreviewData._timing.allMatches(_pages[page]).length,
+      );
+      if (row < count) {
+        _go(page);
+        final match = PreviewData._timing.allMatches(_editor.text).elementAt(row);
+        _select(match.start, match.end);
+        return;
+      }
+      row -= count;
+    }
   }
 
   Future<void> _apply(bool save) => state.run(() async {
+    if (_disabled) return;
     final version = state.previewVersion;
     final text = _all();
-    final path = save ? await state.saveSubtitle(text, widget.source.path) : widget.source.path;
-    if (!mounted || (save && path == null) || version != state.previewVersion) return;
+    var path = widget.source.path;
+    if (save) {
+      setState(() => _working = true);
+      try {
+        path = await state.saveSubtitle(text, path);
+      } finally {
+        if (mounted) setState(() => _working = false);
+      }
+      if (!mounted || path == null || version != state.previewVersion) return;
+    }
     state.applyPreview(
-      PreviewData(text: text, path: path, paired: widget.source.paired, fallback: _fallback),
+      PreviewData(
+        text: text,
+        path: path,
+        file: widget.source.file,
+        paired: widget.source.paired,
+        fallback: widget.source.fallback,
+      ),
     );
     if (mounted) Navigator.pop(context);
   });
 
   @override
   Widget build(BuildContext context) => DialogFrame(
-    title: '字幕编辑',
+    title: _working && _pages.isNotEmpty ? '字幕编辑 · 处理中…' : '字幕编辑',
     width: 900,
     body: SizedBox(
       height: 520,
-      child: _loading
+      child: _loadError != null
+          ? Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(_loadError!, maxLines: 4, overflow: TextOverflow.ellipsis),
+                  const SizedBox(height: 12),
+                  PressButton('重新读取', icon: Icons.refresh, action: _readSource),
+                ],
+              ),
+            )
+          : _pages.isEmpty
           ? Center(
               child: _Motion.enabled(context)
                   ? const CircularProgressIndicator(semanticsLabel: '正在读取…')
@@ -769,15 +832,19 @@ class _EditorDialogState extends State<EditorDialog> {
                   runSpacing: 6,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    PressButton('上一页', action: _page > 0 ? () => _go(_page - 1) : null),
+                    PressButton(
+                      '上一页',
+                      action: !_working && _page > 0 ? () => _go(_page - 1) : null,
+                    ),
                     PressButton(
                       '下一页',
-                      action: _page + 1 < _pages.length ? () => _go(_page + 1) : null,
+                      action: !_working && _page + 1 < _pages.length ? () => _go(_page + 1) : null,
                     ),
                     SizedBox(
                       width: 56,
                       child: TextField(
                         controller: _pageField,
+                        enabled: !_working,
                         keyboardType: TextInputType.number,
                         onSubmitted: (value) => _go((int.tryParse(value) ?? _page + 1) - 1),
                       ),
@@ -785,10 +852,12 @@ class _EditorDialogState extends State<EditorDialog> {
                     Text('/ ${math.max(1, _pages.length)} 页'),
                     _SelectMenu<int>(
                       value: _size,
-                      width: 119,
+                      width: 56 + MediaQuery.textScalerOf(context).scale(14) * 5,
                       options: const {50: '50 段/页', 100: '100 段/页', 200: '200 段/页'},
                       onChanged: (value) {
-                        if (value != _size) unawaited(_analyze(_all(), rebuild: true, size: value));
+                        if (!_working && value != _size) {
+                          unawaited(_analyze(_all(), rebuild: true, size: value));
+                        }
                       },
                     ),
                     SizedBox(
@@ -799,7 +868,7 @@ class _EditorDialogState extends State<EditorDialog> {
                         onSubmitted: (_) => _findNext(),
                       ),
                     ),
-                    PressButton('查找下一个', quiet: true, action: _findNext),
+                    PressButton('查找下一个', quiet: true, action: _working ? null : _findNext),
                   ],
                 ),
                 const SizedBox(height: 9),
@@ -810,6 +879,10 @@ class _EditorDialogState extends State<EditorDialog> {
                     offset: Offset(_pageDirection * 8, 0),
                     child: TextField(
                       controller: _editor,
+                      readOnly: _working,
+                      onChanged: (_) {
+                        if (_issues != null) setState(() => _issues = null);
+                      },
                       focusNode: _focus,
                       scrollController: _editorScroll,
                       expands: true,
@@ -820,9 +893,11 @@ class _EditorDialogState extends State<EditorDialog> {
                         fontFamily: 'Consolas',
                         fontFamilyFallback: ['Microsoft YaHei UI'],
                       ),
-                      decoration: const InputDecoration(
+                      decoration: InputDecoration(
                         labelText: '当前页字幕',
                         alignLabelWithHint: true,
+                        filled: true,
+                        fillColor: Theme.of(context).colorScheme.surface,
                       ),
                     ),
                   ),
@@ -853,7 +928,7 @@ class _EditorDialogState extends State<EditorDialog> {
       PressButton(
         '时间偏移',
         quiet: true,
-        action: _loading
+        action: _disabled
             ? null
             : () async {
                 final offset = await readOffset(context);
@@ -863,10 +938,10 @@ class _EditorDialogState extends State<EditorDialog> {
       PressButton(
         '检查全文',
         quiet: true,
-        action: _loading ? null : () => unawaited(_analyze(_all(), check: true)),
+        action: _disabled ? null : () => unawaited(_analyze(_all(), check: true)),
       ),
-      PressButton('应用到预览', action: _loading ? null : () => unawaited(_apply(false))),
-      PressButton('保存字幕', filled: true, action: _loading ? null : () => unawaited(_apply(true))),
+      PressButton('应用到预览', action: _disabled ? null : () => unawaited(_apply(false))),
+      PressButton('保存字幕', filled: true, action: _disabled ? null : () => unawaited(_apply(true))),
     ],
   );
 }
@@ -981,8 +1056,9 @@ class _MediaDialogState extends State<MediaDialog> {
       if (!mounted || files.isEmpty) return;
       if (!widget.embed) {
         setState(() {
+          final known = _entries.toSet();
           for (final path in files) {
-            if (!_entries.contains(path)) _entries.add(path);
+            if (known.add(path)) _entries.add(path);
           }
         });
         return;
