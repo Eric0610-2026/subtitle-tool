@@ -133,7 +133,7 @@ class _QueueListState extends State<_QueueList> with TickerProviderStateMixin {
       return;
     }
     if (identical(previous, _paths)) return;
-    _enterFrom = previous;
+    _enterFrom = widget.state.ready ? previous : null;
     // Lazy rows first reached by scrolling later must not replay the entrance.
     WidgetsBinding.instance.addPostFrameCallback((_) => _enterFrom = null);
     _exits.removeWhere((path, _) => _paths.contains(path));
@@ -263,6 +263,7 @@ class _QueueListState extends State<_QueueList> with TickerProviderStateMixin {
         ),
       IgnorePointer(
         child: AnimatedSwitcher(
+          key: ValueKey(_Motion.enabled(context)),
           duration: _Motion.duration(context, _Motion.content),
           reverseDuration: _Motion.duration(context, _Motion.feedback),
           switchInCurve: const Interval(.35, 1, curve: _Motion.settle),

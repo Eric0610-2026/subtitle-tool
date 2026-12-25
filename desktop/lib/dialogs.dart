@@ -1213,6 +1213,7 @@ class _RecordsDialogState extends State<RecordsDialog> {
       if (!mounted) return;
       setState(() {
         _data = data;
+        if (_page * 50 >= entries.length) _direction = -1;
         _page = _page.clamp(0, math.max(0, (entries.length - 1) ~/ 50));
         _selected.clear();
       });
@@ -1242,7 +1243,15 @@ class _RecordsDialogState extends State<RecordsDialog> {
   Widget build(BuildContext context) {
     final all = entries;
     final pages = math.max(1, (all.length / 50).ceil());
-    final visible = all.skip(_page * 50).take(50);
+    final cache = widget.cache;
+    final working = _working;
+    // Capture labels and selection for lazy builders on the outgoing page.
+    final visible = all.skip(_page * 50).take(50).map((item) {
+      final key = (cache ? array(item).first : item).toString();
+      final label = cache ? array(item).last.toString() : basename(key);
+      return (key, label, _selected.contains(key));
+    }).toList(growable: false);
+    final message = _error ?? (working ? '正在读取…' : '暂无记录');
     return ListenableBuilder(
       listenable: state,
       builder: (context, _) => DialogFrame(
@@ -1259,10 +1268,11 @@ class _RecordsDialogState extends State<RecordsDialog> {
                         tween: Tween(end: _group == 'done' ? 0.0 : 1.0),
                         duration: _Motion.duration(
                           context,
-                          const Duration(milliseconds: 300),
+                          _Motion.content,
                         ),
                         curve: Curves.easeOutBack,
                         builder: (context, position, child) {
+                          if (!_Motion.enabled(context)) position = _group == 'done' ? 0 : 1;
                           final stretch = math.sin(math.pi * position.clamp(0.0, 1.0));
                           return Align(
                             alignment: Alignment(position * 2 - 1, 0),
@@ -1321,27 +1331,25 @@ class _RecordsDialogState extends State<RecordsDialog> {
               ),
               Expanded(
                 child: ClipRect(
-                  child: _MotionReveal(
-                    trigger: (_group, _page, visible.isEmpty),
-                    offset: Offset(visible.isEmpty ? 0 : _direction * 8, 0),
+                  child: _PageMotion(
+                    direction: _direction,
+                    placeholder: visible.isEmpty,
                     child: visible.isEmpty
-                        ? Center(child: Text(_error ?? (_working ? '正在读取…' : '暂无记录')))
+                        ? Center(key: ValueKey(message), child: Text(message))
                         : ListView.builder(
                             key: ValueKey((_group, _page)),
                             itemCount: visible.length,
                             itemBuilder: (_, index) {
-                              final item = visible.elementAt(index);
-                              final key = (widget.cache ? array(item).first : item).toString();
-                              final value = widget.cache ? array(item).last.toString() : key;
+                              final (key, label, selected) = visible[index];
                               return CheckboxListTile(
                                 dense: true,
                                 controlAffinity: ListTileControlAffinity.leading,
-                                value: _selected.contains(key),
+                                value: selected,
                                 title: Tooltip(
                                   message: key,
-                                  child: Text(widget.cache ? value : basename(value)),
+                                  child: Text(label),
                                 ),
-                                onChanged: _working
+                                onChanged: working
                                     ? null
                                     : (checked) => setState(() {
                                         if (checked!) {

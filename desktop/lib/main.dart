@@ -5,9 +5,11 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
 
+import 'package:animations/animations.dart' as transitions;
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_animate/flutter_animate.dart' as fx;
 import 'package:local_notifier/local_notifier.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
@@ -124,6 +126,8 @@ class DesktopState extends ChangeNotifier
   bool notifierReady = false;
   bool closing = false;
   bool translate = true;
+  bool _awaitingResult = false;
+  Object? completion;
   bool showStageMotion = true;
   String? busy;
   String? output;
@@ -407,13 +411,17 @@ class DesktopState extends ChangeNotifier
         hold = 'running';
         busy = event['kind'] as String?;
         if (busy != null) {
+          completion = null;
+          _awaitingResult = const {'pipeline', 'embed', 'extract'}.contains(busy);
           status =
               const {'pipeline': '处理中', 'model': '模型操作中', 'embed': '嵌入中', 'extract': '提取中'}[busy] ??
               '处理中';
-        } else if (!const {'完成', '已停止', '有失败'}.contains(status)) {
-          status = '就绪';
+        } else {
+          _awaitingResult = false;
+          if (!const {'完成', '已停止', '有失败'}.contains(status)) status = '就绪';
         }
       case 'batch':
+        completion = null;
         overall = stagePercent = 0;
         showStageMotion = false;
         stage = '当前阶段';
@@ -519,6 +527,11 @@ class DesktopState extends ChangeNotifier
             : event['failed'] == true
             ? '有失败'
             : '完成';
+        if (_awaitingResult && event['stopped'] == false && event['failed'] == false &&
+            (busy != 'pipeline' || (event['files'] as num? ?? 0) > 0)) {
+          completion = Object();
+        }
+        _awaitingResult = false;
         if (status == '完成') overall = 100;
         showStageMotion = false;
         overallDetail = event['message'].toString();
@@ -531,6 +544,8 @@ class DesktopState extends ChangeNotifier
         );
         unawaited(_notify(title, overallDetail));
       case 'error':
+        _awaitingResult = false;
+        completion = null;
         status = '有失败';
         showStageMotion = false;
         overallDetail = event['message'].toString();
@@ -538,6 +553,8 @@ class DesktopState extends ChangeNotifier
         if (busy == 'model') modelDetail = overallDetail;
         toast(overallDetail);
       case 'backend_closed':
+        _awaitingResult = false;
+        completion = null;
         hold = 'running';
         ready = false;
         busy = null;

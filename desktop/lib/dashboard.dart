@@ -455,6 +455,29 @@ class Dashboard extends StatefulWidget {
 
 class _DashboardState extends State<Dashboard> {
   DesktopState get state => widget.state;
+  bool _skipEntrance = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_Motion.enabled(context)) _skipEntrance = true;
+  }
+
+  Widget _entrance(int step, Widget child) {
+    final delay = _Motion.stagger * step;
+    return fx.Animate(
+      autoPlay: !_skipEntrance,
+      value: _skipEntrance ? 1 : null,
+      effects: [
+        fx.FadeEffect(begin: .65, end: 1, delay: delay, duration: _Motion.content, curve: _Motion.settle),
+        if (step > 0)
+          fx.MoveEffect(begin: const Offset(0, 5), end: Offset.zero, delay: delay,
+              duration: _Motion.content, curve: _Motion.settle),
+      ],
+      child: child,
+    );
+  }
+
   final _previewScroll = ScrollController();
   final _logScroll = ScrollController();
   Json? _latestLog;
@@ -629,9 +652,9 @@ class _DashboardState extends State<Dashboard> {
                       flex: 3,
                       child: Row(
                         children: [
-                          _panel(state.queue, () => _queue(state.queue)),
+                          _panel(state.queue, () => _queue(state.queue), step: 1),
                           const SizedBox(width: 12),
-                          _panel(state.previewUpdates, _preview),
+                          _panel(state.previewUpdates, _preview, step: 2),
                         ],
                       ),
                     ),
@@ -656,7 +679,7 @@ class _DashboardState extends State<Dashboard> {
               padding: const EdgeInsets.fromLTRB(20, 8, 20, 10),
               child: ListenableBuilder(
                 listenable: state.queue.hasJobs,
-                builder: (_, _) => Row(
+                builder: (_, _) => _entrance(0, Row(
                   children: [
                     PressButton(
                       '开始处理',
@@ -724,7 +747,7 @@ class _DashboardState extends State<Dashboard> {
                           : null,
                     ),
                   ],
-                ),
+                )),
               ),
             ),
           ],
@@ -733,11 +756,12 @@ class _DashboardState extends State<Dashboard> {
     );
   }
 
-  Widget _panel(Listenable updates, Widget Function() buildPanel) => Expanded(
-    child: RepaintBoundary(
+  Widget _panel(Listenable updates, Widget Function() buildPanel, {int? step}) {
+    final panel = RepaintBoundary(
       child: ListenableBuilder(listenable: updates, builder: (_, _) => buildPanel()),
-    ),
-  );
+    );
+    return Expanded(child: step == null ? panel : _entrance(step, panel));
+  }
 
   Future<void> _stop() async {
     if (await ask(context, '停止当前任务？', '已写入的检查点会保留。')) await state.call('stop');
@@ -853,13 +877,6 @@ class _DashboardState extends State<Dashboard> {
     return _previewLines[index] = _SubtitleRow(row, paired);
   }
 
-  static Widget _previewTransition(Widget child, Animation<double> animation) => FadeTransition(
-    opacity: animation,
-    child: child.key == const ValueKey(false)
-        ? ScaleTransition(scale: Tween(begin: .97, end: 1.0).animate(animation), child: child)
-        : child,
-  );
-
   Widget _preview() {
     final preview = state.preview;
     if (_lastPreviewFile != preview.file) {
@@ -924,22 +941,7 @@ class _DashboardState extends State<Dashboard> {
           ),
         ],
         body: ClipRect(
-          child: AnimatedSwitcher(
-            duration: _Motion.duration(context, _Motion.content),
-            reverseDuration: _Motion.duration(context, _Motion.feedback),
-            switchInCurve: const Interval(.15, 1, curve: _Motion.settle),
-            switchOutCurve: Curves.easeInCubic,
-            layoutBuilder: (current, outgoing) => Stack(
-              fit: StackFit.expand,
-              children: [
-                for (final child in outgoing)
-                  ExcludeSemantics(
-                    child: ExcludeFocus(child: IgnorePointer(child: child)),
-                  ),
-                ?current,
-              ],
-            ),
-            transitionBuilder: _previewTransition,
+          child: _PageMotion(
             child: rows.isEmpty
                 ? const _Empty(
                     key: ValueKey(false),
@@ -1038,6 +1040,7 @@ class _DashboardState extends State<Dashboard> {
     title: '处理进度',
     actions: [
       AnimatedSwitcher(
+        key: ValueKey(_Motion.enabled(context)),
         duration: _Motion.duration(context, _Motion.content),
         reverseDuration: _Motion.duration(context, _Motion.feedback),
         switchInCurve: _Motion.standard,
@@ -1065,6 +1068,7 @@ class _DashboardState extends State<Dashboard> {
               'paused' => '已保留当前进度，点击继续恢复处理',
               _ => state.overallDetail,
             },
+            completion: state.completion,
             animate: state.overall > 0 && !{'有失败', '已停止'}.contains(state.status),
           ),
           const SizedBox(height: 10),
@@ -1088,7 +1092,7 @@ class _DashboardState extends State<Dashboard> {
     ),
   );
 
-  Widget _meter(String label, int pct, String detail, {required bool animate}) => Column(
+  Widget _meter(String label, int pct, String detail, {required bool animate, Object? completion}) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
       Row(
@@ -1109,6 +1113,7 @@ class _DashboardState extends State<Dashboard> {
         child: _ProgressBar(
           key: ValueKey(label),
           percent: pct,
+          completion: completion,
           animate: animate && state.hold != 'paused',
         ),
       ),
@@ -1318,7 +1323,8 @@ class _SubtitleRow extends StatelessWidget {
 }
 
 class _ProgressBar extends StatefulWidget {
-  const _ProgressBar({super.key, required this.percent, required this.animate});
+  const _ProgressBar({super.key, required this.percent, required this.animate, this.completion});
+  final Object? completion;
   final int percent;
   final bool animate;
 
@@ -1326,18 +1332,29 @@ class _ProgressBar extends StatefulWidget {
   State<_ProgressBar> createState() => _ProgressBarState();
 }
 
-class _ProgressBarState extends State<_ProgressBar> with SingleTickerProviderStateMixin {
+class _ProgressBarState extends State<_ProgressBar> with TickerProviderStateMixin {
+  late final _sweep = AnimationController(vsync: this, duration: _Motion.sweep, value: 1);
   late final _value = AnimationController(vsync: this, value: widget.percent / 100);
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!_Motion.enabled(context)) _value.value = widget.percent / 100;
+    if (!_Motion.enabled(context)) {
+      _value.value = widget.percent / 100;
+      _sweep.value = 1;
+    }
   }
 
   @override
   void didUpdateWidget(_ProgressBar oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.completion != oldWidget.completion) {
+      if (widget.completion != null && _Motion.enabled(context)) {
+        _sweep.forward(from: 0);
+      } else {
+        _sweep.value = 1;
+      }
+    }
     // Compare rendered snapshots too: multiple backend events can share one frame.
     final target = widget.percent / 100;
     if (!widget.animate || !_Motion.enabled(context) || widget.percent < oldWidget.percent) {
@@ -1349,19 +1366,41 @@ class _ProgressBarState extends State<_ProgressBar> with SingleTickerProviderSta
 
   @override
   void dispose() {
+    _sweep.dispose();
     _value.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) => AnimatedBuilder(
-    animation: _value,
-    builder: (_, _) => LinearProgressIndicator(
-      value: _value.value,
-      backgroundColor: Theme.of(context).colorScheme.onSurface.withValues(alpha: .09),
-      semanticsValue: '${widget.percent}%',
-      minHeight: 6,
-      borderRadius: BorderRadius.circular(5),
+    animation: Listenable.merge([_value, _sweep]),
+    builder: (_, _) => Stack(
+      children: [
+        LinearProgressIndicator(
+          value: _value.value,
+          backgroundColor: Theme.of(context).colorScheme.onSurface.withValues(alpha: .09),
+          semanticsValue: '${widget.percent}%',
+          minHeight: 6,
+          borderRadius: BorderRadius.circular(5),
+        ),
+        if (!_sweep.isCompleted)
+          Positioned.fill(
+            child: FractionallySizedBox(
+              alignment: Alignment.centerLeft,
+              widthFactor: _value.value,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(5),
+                  gradient: LinearGradient(
+                    begin: Alignment(_sweep.value * 2.8 - 1.8, 0),
+                    end: Alignment(_sweep.value * 2.8 - 1, 0),
+                    colors: const [Color(0x00ffffff), Color(0x38ffffff), Color(0x00ffffff)],
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
     ),
   );
 }
