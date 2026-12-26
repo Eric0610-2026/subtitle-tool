@@ -4,75 +4,130 @@ part of 'main.dart';
 class _JobQueue extends ChangeNotifier {
   _JobQueue(this.onSelectionChanged);
   final VoidCallback onSelectionChanged;
-  final _runnable = <String>{};
-  List<String> get unchecked => paths.where((path) => !selected.contains(path)).toList();
-
   final hasJobs = ValueNotifier(false);
   final selectionUpdates = _PanelUpdates();
-  List<Json> jobs = const [];
-  Set<String> paths = {};
-  final selected = <String>{};
-  final _inactive = <String>{};
-  int _selectedInactive = 0;
+  final activityUpdates = _PanelUpdates();
+  String? _current;
+  final _failed = <String>{};
 
-  bool get hasInactive => _inactive.isNotEmpty;
+  void updateActivity(String type, String path) {
+    if (_byPath[path]?['active'] != true) return;
+    if (type == 'file_started') {
+      _current = path;
+      _failed.remove(path);
+    } else {
+      if (_current == path) _current = null;
+      if (type == 'file_failed') _failed.add(path);
+    }
+    activityUpdates.refresh();
+  }
+
+  String activity(String path, String hold) {
+    if (_failed.contains(path)) return '处理失败';
+    if (_current != path) return '等待处理';
+    return switch (hold) {
+      'paused' => '已暂停',
+      'pending' => '正在暂停',
+      _ => '处理中',
+    };
+  }
+
+  // The insertion-ordered map owns live membership. Only materialize snapshots
+  // when read, so a burst of completions can share one render pass.
+  Map<String, Json> _byPath = {};
+  List<Json>? _jobs;
+  Set<String>? _paths;
+  List<Json> get jobs => _jobs ??= _byPath.values.toList(growable: false);
+  Set<String> get paths => _paths ??= _byPath.keys.toSet();
+  List<String> get unchecked => _byPath.keys.where((path) => !selected.contains(path)).toList();
+  final selected = <String>{};
+  int _inactive = 0, _runnable = 0;
+  int _selectedInactive = 0, _selectedRunnable = 0;
+
+  bool get hasInactive => _inactive > 0;
   bool get canChangeSelection => _selectedInactive > 0;
 
-  void replace(dynamic items) {
-    // Keep the previous snapshot intact for any rows that are still animating out.
-    final previousPaths = paths;
-    jobs = <Json>[];
-    paths = {};
-    _inactive.clear();
-    _selectedInactive = 0;
-    _runnable.clear();
-    for (final item in array(items)) {
-      final job = item is Json ? item : object(item);
-      final path = job['path'] as String;
-      jobs.add(job);
-      paths.add(path);
-      if (!previousPaths.contains(path) && job['ignored'] != true) selected.add(path);
-      if (job['ignored'] != true) _runnable.add(path);
-      if (job['active'] != true) {
-        _inactive.add(path);
-        if (selected.contains(path)) _selectedInactive++;
-      }
-    }
-    selected.retainAll(paths);
-    hasJobs.value = selected.any(_runnable.contains);
+  void _publish() {
+    _jobs = null;
+    _paths = null;
+    hasJobs.value = _selectedRunnable > 0;
     notifyListeners();
   }
 
+  void removeCompleted(String path) {
+    final job = _byPath[path];
+    if (job == null || job['active'] != true) return;
+    _byPath.remove(path);
+    if (_current == path) _current = null;
+    _failed.remove(path);
+    final wasSelected = selected.remove(path);
+    if (job['ignored'] != true) {
+      _runnable--;
+      if (wasSelected) _selectedRunnable--;
+    }
+    _publish();
+  }
+
+  void replace(dynamic items) {
+    final previous = _byPath;
+    _byPath = {};
+    _inactive = _runnable = _selectedInactive = _selectedRunnable = 0;
+    for (final item in array(items)) {
+      final job = item is Json ? item : object(item);
+      final path = job['path'] as String;
+      if (_byPath.containsKey(path)) continue;
+      _byPath[path] = job;
+      if (job['ignored'] != true) {
+        _runnable++;
+        if (!previous.containsKey(path)) selected.add(path);
+        if (selected.contains(path)) _selectedRunnable++;
+      }
+      if (job['active'] != true) {
+        _inactive++;
+        if (selected.contains(path)) _selectedInactive++;
+      }
+    }
+    selected.removeWhere((path) => !_byPath.containsKey(path));
+    if (_byPath[_current]?['active'] != true) _current = null;
+    _failed.removeWhere((path) => _byPath[path]?['active'] != true);
+    _publish();
+  }
+
   void _selectionChanged() {
-    hasJobs.value = selected.any(_runnable.contains);
+    hasJobs.value = _selectedRunnable > 0;
     selectionUpdates.refresh();
     onSelectionChanged();
   }
 
   void setSelected(String path, bool value) {
-    if (!paths.contains(path)) return;
+    final job = _byPath[path];
+    if (job == null) return;
     final changed = value ? selected.add(path) : selected.remove(path);
     if (!changed) return;
-    if (_inactive.contains(path)) _selectedInactive += value ? 1 : -1;
+    if (job['active'] != true) _selectedInactive += value ? 1 : -1;
+    if (job['ignored'] != true) _selectedRunnable += value ? 1 : -1;
     _selectionChanged();
   }
 
   void selectOnly(String path) {
-    if (!paths.contains(path) || (selected.length == 1 && selected.contains(path))) return;
+    final job = _byPath[path];
+    if (job == null || (selected.length == 1 && selected.contains(path))) return;
     selected
       ..clear()
       ..add(path);
-    _selectedInactive = _inactive.contains(path) ? 1 : 0;
+    _selectedInactive = job['active'] == true ? 0 : 1;
+    _selectedRunnable = job['ignored'] == true ? 0 : 1;
     _selectionChanged();
   }
 
   void toggleAll() {
-    if (selected.length == jobs.length) {
+    if (selected.length == _byPath.length) {
       selected.clear();
-      _selectedInactive = 0;
+      _selectedInactive = _selectedRunnable = 0;
     } else {
-      selected.addAll(paths);
-      _selectedInactive = _inactive.length;
+      selected.addAll(_byPath.keys);
+      _selectedInactive = _inactive;
+      _selectedRunnable = _runnable;
     }
     _selectionChanged();
   }
@@ -195,31 +250,14 @@ class _QueueListState extends State<_QueueList> with TickerProviderStateMixin {
         .where((other) => other != path && queue.paths.contains(other))
         .length;
     order.insert(preceding, path);
-    unawaited(state.run(() async {
-      await state.call('change_queue', ['reorder', order]);
-    }));
-  }
-
-  Widget _proxy(Widget child, int index, Animation<double> animation) {
-    final colors = Theme.of(context).colorScheme;
-    final lift = _Motion.enabled(context)
-        ? animation.drive(CurveTween(curve: _Motion.settle))
-        : kAlwaysCompleteAnimation;
-    return AnimatedBuilder(
-      animation: lift,
-      child: child,
-      builder: (_, child) => Material(
-        elevation: 4 * lift.value,
-        color: colors.surfaceContainerHigh,
-        shadowColor: colors.shadow.withValues(alpha: .25),
-        borderRadius: BorderRadius.circular(12),
-        clipBehavior: Clip.antiAlias,
-        child: child,
-      ),
+    unawaited(
+      state.run(() async {
+        await state.call('change_queue', ['reorder', order]);
+      }),
     );
   }
 
-  Widget _buildRow(BuildContext context, int index) {
+  Widget _buildRow(int index, double extent) {
     final job = _rows[index];
     final path = job['path'] as String;
     final exit = _exits[path];
@@ -232,18 +270,58 @@ class _QueueListState extends State<_QueueList> with TickerProviderStateMixin {
       return _MotionReveal(
         key: ValueKey(path),
         onMount: _enterFrom?.contains(path) == false,
-        offset: const Offset(0, 5),
         initialOpacity: .65,
         child: tile,
       );
     }
-    return SizeTransition(
+    return ClipRect(
       key: ValueKey(path),
-      sizeFactor: exit,
-      alignment: Alignment.topCenter,
-      child: FadeTransition(
-        opacity: exit.drive(CurveTween(curve: const Interval(.35, 1))),
-        child: ExcludeSemantics(child: ExcludeFocus(child: IgnorePointer(child: tile))),
+      child: OverflowBox(
+        alignment: Alignment.topCenter,
+        minHeight: extent,
+        maxHeight: extent,
+        child: FadeTransition(
+          opacity: exit.drive(CurveTween(curve: const Interval(.35, 1))),
+          child: ExcludeSemantics(
+            child: ExcludeFocus(child: IgnorePointer(child: tile)),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _list(BuildContext context) {
+    // Both lines are single-line. Give Flutter their extent up front so that a
+    // scrollbar jump doesn't build every intervening tile to measure it.
+    final scaler = MediaQuery.textScalerOf(context);
+    final text = Theme.of(context).textTheme;
+    double line(TextStyle style) => scaler.scale(style.fontSize!) * (style.height ?? 1.4);
+    final extent = math.max(
+      54.0,
+      (line(text.bodyMedium!) + line(text.bodySmall!) + 16).ceilToDouble(),
+    );
+    final enabled = _Motion.enabled(context);
+    final shrinking = _exits.isNotEmpty;
+    // Only the row constraints change during removal. Reuse the visible children
+    // on each tick and release them as soon as that snapshot is replaced.
+    final tiles = <int, Widget>{};
+    return ListenableBuilder(
+      listenable: Listenable.merge(_controllers.toList()),
+      builder: (context, _) => ReorderableListView.builder(
+        scrollController: widget.state.queueScroll,
+        buildDefaultDragHandles: false,
+        itemCount: _rows.length,
+        itemExtent: shrinking ? null : extent,
+        itemExtentBuilder: !shrinking
+            ? null
+            : (i, _) {
+                if (i >= _rows.length) return null;
+                return extent * (_exits[_rows[i]['path']]?.value ?? 1);
+              },
+        proxyDecorator: enabled ? null : (child, _, _) => Material(child: child),
+        onReorderItem: _reorder,
+        itemBuilder: (_, i) =>
+            shrinking ? tiles.putIfAbsent(i, () => _buildRow(i, extent)) : _buildRow(i, extent),
       ),
     );
   }
@@ -252,28 +330,16 @@ class _QueueListState extends State<_QueueList> with TickerProviderStateMixin {
   Widget build(BuildContext context) => Stack(
     fit: StackFit.expand,
     children: [
-      if (_rows.isNotEmpty)
-        ReorderableListView.builder(
-          scrollController: widget.state.queueScroll,
-          buildDefaultDragHandles: false,
-          itemCount: _rows.length,
-          proxyDecorator: _proxy,
-          onReorderItem: _reorder,
-          itemBuilder: _buildRow,
-        ),
+      if (_rows.isNotEmpty) _list(context),
       IgnorePointer(
+        ignoring: _paths.isNotEmpty,
         child: AnimatedSwitcher(
           key: ValueKey(_Motion.enabled(context)),
           duration: _Motion.duration(context, _Motion.content),
           reverseDuration: _Motion.duration(context, _Motion.feedback),
-          switchInCurve: const Interval(.35, 1, curve: _Motion.settle),
-          switchOutCurve: Curves.easeInCubic,
+          transitionBuilder: _fadeScale,
           child: _paths.isEmpty
-              ? const _Empty(
-                  icon: Icons.upload_file_rounded,
-                  title: '拖入视频、音频或文件夹',
-                  detail: '拖动列表右侧手柄可调整顺序',
-                )
+              ? const _Empty(icon: lucide.folder_up, title: '拖入视频、音频或文件夹', detail: '也可以点击上方的“添加文件”')
               : const SizedBox.shrink(),
         ),
       ),
@@ -336,17 +402,14 @@ class _QueueTileState extends State<_QueueTile> {
     final colors = theme.colorScheme;
     final size = (job['size'] as String? ?? '').replaceAll('[', '').replaceAll(']', '');
     final details = [audio ? '音频' : '视频', if (size.isNotEmpty) size].join(' · ');
-    final status = ignored
-        ? '已忽略'
-        : state.hold == 'paused'
-        ? '已暂停'
-        : '处理中';
     return ListTile(
       dense: true,
       selected: _selected,
       shape: Border(bottom: BorderSide(color: colors.outlineVariant.withValues(alpha: .35))),
       selectedColor: colors.onSurface,
-      selectedTileColor: colors.primary.withValues(alpha: active ? .11 : .045),
+      selectedTileColor: colors.primary.withValues(alpha: active ? .11 : .042),
+      hoverColor: colors.primary.withValues(alpha: .065),
+      horizontalTitleGap: 8,
       textColor: ignored ? colors.onSurfaceVariant : colors.onSurface,
       leading: Checkbox(
         value: _selected,
@@ -384,12 +447,23 @@ class _QueueTileState extends State<_QueueTile> {
           ),
           if (ignored || active) ...[
             const SizedBox(width: 12),
-            Text(
-              status,
-              style: theme.textTheme.labelMedium?.copyWith(
-                color: ignored ? colors.onSurfaceVariant : colors.primary,
-                fontWeight: FontWeight.w600,
-              ),
+            ListenableBuilder(
+              listenable: queue.activityUpdates,
+              builder: (context, _) {
+                final status = ignored ? '已忽略' : queue.activity(path, state.hold);
+                final color = switch (status) {
+                  '处理失败' => colors.error,
+                  '已忽略' || '等待处理' => colors.onSurfaceVariant,
+                  _ => colors.primary,
+                };
+                return Text(
+                  status,
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: color,
+                    fontWeight: FontWeight.w600,
+                  ),
+                );
+              },
             ),
           ],
         ],
@@ -399,7 +473,14 @@ class _QueueTileState extends State<_QueueTile> {
         enabled: state.ready && queue.paths.contains(path),
         child: Padding(
           padding: const EdgeInsets.all(7),
-          child: Icon(Icons.drag_handle, size: 18, color: colors.onSurfaceVariant),
+          child: MouseRegion(
+            cursor: SystemMouseCursors.grab,
+            child: Icon(
+              Icons.drag_indicator_rounded,
+              size: 19,
+              color: colors.onSurfaceVariant.withValues(alpha: .65),
+            ),
+          ),
         ),
       ),
       onTap: !state.ready

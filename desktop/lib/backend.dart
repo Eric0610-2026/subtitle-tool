@@ -28,6 +28,15 @@ FutureOr<Json> _decodeLine(String line) {
 
 Future<String> _encodeLarge(Json request) => Isolate.run(() => jsonEncode(request));
 
+// Language corrections nest the selected paths inside a map. Checking just the
+// top-level arguments misses the largest request when all media are selected.
+bool _largeArgument(dynamic value) => switch (value) {
+  String text => text.length >= _largeMessage,
+  List items => items.length >= 512 || items.any(_largeArgument),
+  Map fields => fields.length >= 512 || fields.values.any(_largeArgument),
+  _ => false,
+};
+
 class Backend {
   Backend(this.root);
 
@@ -116,13 +125,18 @@ class Backend {
     final process = _process;
     if (process == null || _closing) throw StateError('字幕处理后端已退出');
     final id = ++_nextId;
-    final request = {'id': id, 'command': command, 'args': args};
+    final request = {
+      'id': id,
+      'command': command,
+      'args': args,
+      if (command == 'initial_state') 'queueDeltas': true,
+    };
     final reply = _pending[id] = Completer<dynamic>();
     // Keep request order when a large save is still being encoded.
     _writes = _writes.then((_) async {
       try {
         if (process != _process) throw StateError('字幕处理后端已退出');
-        final large = args.any((arg) => arg is String && arg.length >= _largeMessage);
+        final large = args.any(_largeArgument);
         process.stdin.writeln(large ? await _encodeLarge(request) : jsonEncode(request));
       } catch (error, stack) {
         _pending.remove(id)?.completeError(error, stack);

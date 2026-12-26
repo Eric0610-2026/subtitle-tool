@@ -7,8 +7,8 @@ abstract final class _Motion {
   static const progress = Duration(milliseconds: 145);
   static const stagger = Duration(milliseconds: 25);
   static const sweep = Duration(milliseconds: 400);
-  static const settle = Cubic(.22, .72, .22, 1);
-  static const standard = Cubic(.3, 0, .25, 1);
+  static const settle = Curves.easeOutCubic;
+  static const standard = Curves.easeInOutCubic;
 
   static bool enabled(BuildContext context) => !MediaQuery.disableAnimationsOf(context);
 
@@ -37,59 +37,52 @@ class _MotionReveal extends StatefulWidget {
   State<_MotionReveal> createState() => _MotionRevealState();
 }
 
-class _MotionRevealState extends State<_MotionReveal> with SingleTickerProviderStateMixin {
-  late final _controller = AnimationController(vsync: this, duration: _Motion.content, value: 1);
-  late final _progress = _controller.drive(CurveTween(curve: _Motion.settle));
-  bool _firstBuild = true;
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (!_Motion.enabled(context)) {
-      _controller.value = 1;
-    } else if (_firstBuild && widget.onMount) {
-      _controller.forward(from: 0);
-    }
-    _firstBuild = false;
-  }
+class _MotionRevealState extends State<_MotionReveal> {
+  // Animate owns and disposes the controller. Replay in place so the editor
+  // retains its focus, selection and scroll position across page changes.
+  AnimationController? _reveal;
+  late final bool _animated = widget.onMount || widget.trigger != null;
 
   @override
   void didUpdateWidget(_MotionReveal oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.trigger != oldWidget.trigger && _Motion.enabled(context)) {
-      _controller.forward(from: 0);
+      _reveal?.forward(from: 0);
     }
   }
 
   @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => FadeTransition(
-    opacity: _progress.drive(Tween(begin: widget.initialOpacity, end: 1.0)),
-    child: MatrixTransition(
-      animation: _progress,
-      alignment: Alignment.topLeft,
-      onTransform: (value) => Matrix4.translationValues(
-        widget.offset.dx * (1 - value),
-        widget.offset.dy * (1 - value),
-        0,
-      ),
-      child: widget.child,
-    ),
-  );
+  Widget build(BuildContext context) => !_animated
+      ? widget.child
+      : fx.Animate(
+          autoPlay: false,
+          onInit: (controller) {
+            _reveal = controller;
+            if (widget.onMount && _Motion.enabled(context)) {
+              controller.forward();
+            } else {
+              controller.value = 1;
+            }
+          },
+          value: _Motion.enabled(context) ? null : 1,
+          effects: [
+            fx.FadeEffect(
+              begin: widget.initialOpacity,
+              duration: _Motion.content,
+              curve: _Motion.settle,
+            ),
+            fx.MoveEffect(begin: widget.offset, transformHitTests: false),
+          ],
+          child: widget.child,
+        );
 }
 
-/// Keep only the latest outgoing page. An unbounded stack can attach several
-/// subtitle lists to the same scroll controller during rapid open/clear cycles.
+/// Use Material page transitions but mount at most one outgoing page. Rapid
+/// empty/table/empty changes must never attach two lists to one scroll controller.
 class _PageMotion extends StatefulWidget {
   const _PageMotion({required this.child, this.direction, this.placeholder = false});
 
   final Widget child;
-  // Null selects the preview's fade through. Records use signed page direction.
   final int? direction;
   final bool placeholder;
 
@@ -97,85 +90,87 @@ class _PageMotion extends StatefulWidget {
   State<_PageMotion> createState() => _PageMotionState();
 }
 
-class _PageMotionState extends State<_PageMotion> with SingleTickerProviderStateMixin {
-  late final _progress = AnimationController(vsync: this, duration: _Motion.content, value: 1);
-  late final _backward = ReverseAnimation(_progress);
-  Widget? _previous;
-  bool _fadeOnly = false;
-  bool _reverse = false;
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (!_Motion.enabled(context)) {
-      _previous = null;
-      _progress.value = 1;
-    }
-  }
+class _PageMotionState extends State<_PageMotion> {
+  int _page = 0;
+  bool _placeholder = false;
 
   @override
   void didUpdateWidget(_PageMotion oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.child.key == oldWidget.child.key || !_Motion.enabled(context)) return;
-    _previous = oldWidget.child;
-    _fadeOnly = widget.direction != null && (oldWidget.placeholder || widget.placeholder);
-    _reverse = !_fadeOnly && (widget.direction ?? 1) < 0;
-    _progress.forward(from: 0).then((_) {
-      if (mounted && _progress.isCompleted) setState(() => _previous = null);
-    });
+    if (!Widget.canUpdate(widget.child, oldWidget.child)) {
+      _page++;
+      _placeholder = widget.placeholder || oldWidget.placeholder;
+    }
   }
 
   @override
-  void dispose() {
-    _progress.dispose();
-    super.dispose();
-  }
-
-  Widget _page(Widget child, {required bool outgoing}) {
-    // On a back navigation the old page pops and uncovers the new page.
-    final motion = _reverse ? _backward : _progress;
-    final usePrimary = _reverse ? outgoing : !outgoing;
-    final primary = usePrimary ? motion : kAlwaysCompleteAnimation;
-    final secondary = usePrimary ? kAlwaysDismissedAnimation : motion;
-    final Widget transition;
-    if (widget.direction == null) {
-      transition = transitions.FadeThroughTransition(
-        animation: primary,
-        secondaryAnimation: secondary,
-        fillColor: Theme.of(context).colorScheme.surfaceContainerLow,
-        child: child,
-      );
-    } else {
-      final fade = outgoing ? _backward : _progress;
-      transition = FadeTransition(
-        opacity: _fadeOnly
-            ? fade.drive(CurveTween(curve: const Interval(.5, 1)))
-            : kAlwaysCompleteAnimation,
-        child: transitions.SharedAxisTransition(
-          animation: _fadeOnly ? kAlwaysCompleteAnimation : primary,
-          secondaryAnimation: _fadeOnly ? kAlwaysDismissedAnimation : secondary,
-          transitionType: transitions.SharedAxisTransitionType.horizontal,
-          fillColor: Colors.transparent,
-          child: child,
-        ),
-      );
-    }
-    return ExcludeSemantics(
-      key: child.key,
-      excluding: outgoing,
-      child: ExcludeFocus(
-        excluding: outgoing,
-        child: IgnorePointer(ignoring: outgoing, child: transition),
-      ),
+  Widget build(BuildContext context) {
+    final motion = _Motion.enabled(context);
+    final shared = widget.direction != null && !_placeholder;
+    return transitions.PageTransitionSwitcher(
+      duration: motion ? _Motion.content : Duration.zero,
+      reverse: shared && widget.direction! < 0,
+      layoutBuilder: (pages) => Stack(fit: StackFit.expand, children: pages),
+      transitionBuilder: (page, primary, secondary) {
+        final outgoing = page.key != ValueKey(_page);
+        if (outgoing && (!motion || page.key != ValueKey(_page - 1))) {
+          return const SizedBox.shrink();
+        }
+        final enter = motion ? primary : kAlwaysCompleteAnimation;
+        final exit = motion ? secondary : kAlwaysDismissedAnimation;
+        return ExcludeSemantics(
+          excluding: outgoing,
+          child: ExcludeFocus(
+            excluding: outgoing,
+            child: IgnorePointer(
+              ignoring: outgoing,
+              child: shared
+                  ? transitions.SharedAxisTransition(
+                      animation: enter,
+                      secondaryAnimation: exit,
+                      transitionType: transitions.SharedAxisTransitionType.horizontal,
+                      fillColor: Colors.transparent,
+                      child: page,
+                    )
+                  : transitions.FadeThroughTransition(
+                      animation: enter,
+                      secondaryAnimation: exit,
+                      // The panel/dialog directly behind the switcher already
+                      // paints the surface. An opaque fill here would sit above
+                      // the dialog's Material and hide ListTile ink/hover.
+                      fillColor: Colors.transparent,
+                      child: page,
+                    ),
+            ),
+          ),
+        );
+      },
+      child: KeyedSubtree(key: ValueKey(_page), child: widget.child),
     );
   }
+}
+
+Widget _fadeScale(Widget child, Animation<double> animation) =>
+    transitions.FadeScaleTransition(animation: animation, child: child);
+
+/// Lucide's hover trigger runs just once. Replacing only the icon stops an
+/// in-flight hover immediately when Windows turns off animations.
+class _MotionIcon extends StatelessWidget {
+  const _MotionIcon(this.icon, {required this.color, this.size = 19});
+
+  final lucide.LucideAnimatedIconData icon;
+  final Color color;
+  final double size;
 
   @override
-  Widget build(BuildContext context) => Stack(
-    fit: StackFit.expand,
-    children: [
-      if (_previous != null) _page(_previous!, outgoing: true),
-      _page(widget.child, outgoing: false),
-    ],
-  );
+  Widget build(BuildContext context) {
+    final enabled = _Motion.enabled(context);
+    return lucide.LucideAnimatedIcon(
+      key: ValueKey(enabled),
+      icon: icon,
+      color: color,
+      size: size,
+      trigger: enabled ? lucide.AnimationTrigger.onHover : lucide.AnimationTrigger.manual,
+    );
+  }
 }

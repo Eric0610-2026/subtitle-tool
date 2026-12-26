@@ -8,65 +8,88 @@ class DialogFrame extends StatelessWidget {
     this.actions = const [],
     this.width = 680,
     this.dismiss = true,
+    this.icon,
   });
   final String title;
   final Widget body;
   final List<Widget> actions;
   final double width;
   final bool dismiss;
+  final lucide.LucideAnimatedIconData? icon;
 
   @override
-  Widget build(BuildContext context) => Dialog(
-    backgroundColor: Theme.of(context).colorScheme.surfaceContainerLow,
-    insetAnimationDuration: _Motion.duration(context, _Motion.feedback),
-    insetAnimationCurve: _Motion.standard,
-    insetPadding: const EdgeInsets.all(28),
-    clipBehavior: Clip.antiAlias,
-    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
-    child: SizedBox(
-      width: width,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(19, 12, 10, 10),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    title,
-                    style: Theme.of(context).textTheme.titleLarge,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                if (dismiss)
-                  IconButton(
-                    onPressed: () => Navigator.maybePop(context),
-                    tooltip: '关闭',
-                    icon: const Icon(Icons.close),
-                  ),
-              ],
-            ),
-          ),
-          const Divider(height: 1),
-          Flexible(
-            child: Padding(padding: const EdgeInsets.all(16), child: body),
-          ),
-          if (actions.isNotEmpty) ...[
-            const Divider(height: 1),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-              child: OverflowBar(alignment: MainAxisAlignment.end, spacing: 5, children: actions),
-            ),
-          ],
-        ],
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Dialog(
+      backgroundColor: colors.surfaceContainerLow,
+      insetAnimationDuration: _Motion.duration(context, _Motion.feedback),
+      insetAnimationCurve: _Motion.standard,
+      insetPadding: const EdgeInsets.all(28),
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: BorderSide(color: colors.outlineVariant.withValues(alpha: .68)),
       ),
-    ),
-  );
+      child: SizedBox(
+        width: width,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 11, 8, 10),
+              child: Row(
+                children: [
+                  if (icon case final icon?) ...[
+                    Container(
+                      padding: const EdgeInsets.all(6),
+                      decoration: BoxDecoration(
+                        color: colors.primary.withValues(alpha: .10),
+                        borderRadius: BorderRadius.circular(9),
+                      ),
+                      child: _MotionIcon(icon, color: colors.primary, size: 18),
+                    ),
+                    const SizedBox(width: 10),
+                  ],
+                  Expanded(
+                    child: Text(
+                      title,
+                      style: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  if (dismiss)
+                    FButton.icon(
+                      variant: .ghost,
+                      size: .sm,
+                      onPress: () => Navigator.maybePop(context),
+                      semanticsLabel: '关闭',
+                      semanticsTooltip: '关闭',
+                      child: const Icon(Icons.close, size: 18),
+                    ),
+                ],
+              ),
+            ),
+            const Divider(height: 1),
+            Flexible(
+              child: Padding(padding: const EdgeInsets.all(16), child: body),
+            ),
+            if (actions.isNotEmpty) ...[
+              const Divider(height: 1),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                child: OverflowBar(alignment: MainAxisAlignment.end, spacing: 5, children: actions),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
 }
 
-Future<double?> readOffset(BuildContext context) =>
-    showMotionDialog<double>(context, const _OffsetDialog());
+Future<double?> readOffset(BuildContext context, {BuildContext? source}) =>
+    showMotionDialog<double>(context, const _OffsetDialog(), source: source);
 
 class _OffsetDialog extends StatefulWidget {
   const _OffsetDialog();
@@ -95,6 +118,7 @@ class _OffsetDialogState extends State<_OffsetDialog> {
   @override
   Widget build(BuildContext context) => DialogFrame(
     title: '时间偏移',
+    icon: lucide.clock,
     width: 360,
     body: TextField(
       controller: _field,
@@ -103,7 +127,73 @@ class _OffsetDialogState extends State<_OffsetDialog> {
       decoration: InputDecoration(labelText: '偏移秒数', helperText: '正数延后，负数提前', errorText: _error),
       onSubmitted: (_) => _submit(),
     ),
-    actions: [PressButton('应用', filled: true, action: _submit)],
+    actions: [
+      FButton(
+        mainAxisSize: .min,
+        variant: .primary,
+        size: .md,
+        child: Text('应用'),
+        onPress: _submit,
+      ),
+    ],
+  );
+}
+
+class _CorrectionDialog extends StatefulWidget {
+  const _CorrectionDialog({required this.count, required this.languages});
+  final int count;
+  final Json languages;
+
+  @override
+  State<_CorrectionDialog> createState() => _CorrectionDialogState();
+}
+
+class _CorrectionDialogState extends State<_CorrectionDialog> {
+  String? _language;
+
+  @override
+  Widget build(BuildContext context) => DialogFrame(
+    title: '纠正语言',
+    width: 460,
+    body: SingleChildScrollView(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('仅对勾选的 ${widget.count} 个文件生效，不改变默认识别语言。'),
+          const SizedBox(height: 12),
+          _SelectMenu<String>(
+            label: '原声语言',
+            value: _language,
+            options: {
+              for (final entry in widget.languages.entries)
+                if (entry.key != 'auto') entry.key: entry.value.toString(),
+            },
+            onChanged: (value) => setState(() => _language = value),
+          ),
+          const SizedBox(height: 12),
+          Text(
+            '将跳过已有字幕，从头转写。可能被覆盖的同语言字幕和旧断点会先备份到媒体所在目录。其他语言的字幕保留在原处。',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ],
+      ),
+    ),
+    actions: [
+      FButton(
+        mainAxisSize: .min,
+        variant: .ghost,
+        size: .md,
+        onPress: () => Navigator.pop(context),
+        child: Text('取消'),
+      ),
+      FButton(
+        mainAxisSize: .min,
+        variant: .primary,
+        size: .md,
+        onPress: _language == null ? null : () => Navigator.pop(context, _language),
+        child: Text('从头转写'),
+      ),
+    ],
   );
 }
 
@@ -145,9 +235,14 @@ class _SettingsDialogState extends State<SettingsDialog> {
     super.dispose();
   }
 
-  Future<void> _showAppearance() async {
+  Future<void> _showAppearance(BuildContext source) async {
     try {
-      await showMotionDialog(context, _AppearanceDialog(state: state), liveTheme: true);
+      await showMotionDialog(
+        context,
+        _AppearanceDialog(state: state),
+        liveTheme: true,
+        source: source,
+      );
     } finally {
       state.previewAppearance(null);
     }
@@ -207,9 +302,12 @@ class _SettingsDialogState extends State<SettingsDialog> {
           ),
         ),
         const SizedBox(width: 7),
-        PressButton(
-          '浏览',
-          action: () => unawaited(
+        FButton(
+          mainAxisSize: .min,
+          variant: .secondary,
+          size: .sm,
+          child: Text('浏览'),
+          onPress: () => unawaited(
             state.run(() async {
               final controller = _fields[key]!;
               final path = await getDirectoryPath(
@@ -262,14 +360,20 @@ class _SettingsDialogState extends State<SettingsDialog> {
   @override
   Widget build(BuildContext context) => DialogFrame(
     title: '更多设置',
+    icon: lucide.settings,
     body: SingleChildScrollView(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          PressButton(
-            '外观',
-            icon: Icons.palette_outlined,
-            action: _saving ? null : () => unawaited(_showAppearance()),
+          Builder(
+            builder: (source) => FButton(
+              mainAxisSize: .min,
+              variant: .secondary,
+              size: .sm,
+              prefix: Icon(Icons.palette_outlined),
+              child: Text('外观'),
+              onPress: _saving ? null : () => unawaited(_showAppearance(source)),
+            ),
           ),
           const Divider(height: 20),
           Text('语音识别', style: Theme.of(context).textTheme.titleMedium),
@@ -323,25 +427,54 @@ class _SettingsDialogState extends State<SettingsDialog> {
             ],
           ),
           if (_error case final error?)
-            Text(error, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+            Text(
+              error,
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                color: Theme.of(context).colorScheme.error,
+              ),
+            ),
         ],
       ),
     ),
     actions: [
-      PressButton(
-        '处理历史',
-        quiet: true,
-        action: () =>
-            unawaited(showMotionDialog(context, RecordsDialog(state: state, cache: false))),
+      Builder(
+        builder: (source) => FButton(
+          mainAxisSize: .min,
+          variant: .ghost,
+          size: .sm,
+          prefix: Icon(Icons.history),
+          child: Text('处理历史'),
+          onPress: () => unawaited(
+            showMotionDialog(context, RecordsDialog(state: state, cache: false), source: source),
+          ),
+        ),
       ),
-      PressButton(
-        '翻译缓存',
-        quiet: true,
-        action: () =>
-            unawaited(showMotionDialog(context, RecordsDialog(state: state, cache: true))),
+      Builder(
+        builder: (source) => FButton(
+          mainAxisSize: .min,
+          variant: .ghost,
+          size: .sm,
+          prefix: Icon(Icons.storage_rounded),
+          child: Text('翻译缓存'),
+          onPress: () => unawaited(
+            showMotionDialog(context, RecordsDialog(state: state, cache: true), source: source),
+          ),
+        ),
       ),
-      PressButton('本次有效', action: _saving ? null : () => unawaited(_save(false))),
-      PressButton('永久保存', filled: true, action: _saving ? null : () => unawaited(_save(true))),
+      FButton(
+        mainAxisSize: .min,
+        variant: .secondary,
+        size: .sm,
+        child: Text('本次有效'),
+        onPress: _saving ? null : () => unawaited(_save(false)),
+      ),
+      FButton(
+        mainAxisSize: .min,
+        variant: .primary,
+        size: .md,
+        child: Text('永久保存'),
+        onPress: _saving ? null : () => unawaited(_save(true)),
+      ),
     ],
   );
 }
@@ -428,6 +561,7 @@ class _AppearanceDialogState extends State<_AppearanceDialog> {
     canPop: !_saving,
     child: DialogFrame(
       title: '外观',
+      icon: lucide.sparkles,
       width: 440,
       dismiss: !_saving,
       body: SingleChildScrollView(
@@ -475,17 +609,36 @@ class _AppearanceDialogState extends State<_AppearanceDialog> {
               ),
             ),
             if (_error case final error?)
-              Text(error, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+              Text(
+                error,
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  color: Theme.of(context).colorScheme.error,
+                ),
+              ),
           ],
         ),
       ),
       actions: [
-        PressButton('恢复默认', quiet: true, action: _saving ? null : () => _selectAccent(null)),
-        PressButton('取消', action: _saving ? null : () => Navigator.pop(context)),
-        PressButton(
-          '保存',
-          filled: true,
-          action: _saving || _invalidHex ? null : () => unawaited(_save()),
+        FButton(
+          mainAxisSize: .min,
+          variant: .ghost,
+          size: .sm,
+          child: Text('恢复默认'),
+          onPress: _saving ? null : () => _selectAccent(null),
+        ),
+        FButton(
+          mainAxisSize: .min,
+          variant: .outline,
+          size: .sm,
+          child: Text('取消'),
+          onPress: _saving ? null : () => Navigator.pop(context),
+        ),
+        FButton(
+          mainAxisSize: .min,
+          variant: .primary,
+          size: .md,
+          child: Text('保存'),
+          onPress: _saving || _invalidHex ? null : () => unawaited(_save()),
         ),
       ],
     ),
@@ -529,9 +682,12 @@ class _ModelsDialogState extends State<ModelsDialog> {
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          PressButton(
-            '加载',
-            action: enabled && !loaded && !running
+          FButton(
+            mainAxisSize: .min,
+            variant: .secondary,
+            size: .sm,
+            child: Text('加载'),
+            onPress: enabled && !loaded && !running
                 ? () => unawaited(
                     state.run(() async {
                       await state.call('operate_model', [model, 'load']);
@@ -539,10 +695,12 @@ class _ModelsDialogState extends State<ModelsDialog> {
                   )
                 : null,
           ),
-          PressButton(
-            '卸下',
-            quiet: true,
-            action: enabled && (loaded || running)
+          FButton(
+            mainAxisSize: .min,
+            variant: .ghost,
+            size: .sm,
+            child: Text('卸下'),
+            onPress: enabled && (loaded || running)
                 ? () => unawaited(
                     state.run(() async {
                       await state.call('operate_model', [model, 'unload']);
@@ -560,6 +718,7 @@ class _ModelsDialogState extends State<ModelsDialog> {
     listenable: Listenable.merge([state, state.modelUpdates]),
     builder: (context, _) => DialogFrame(
       title: '本地模型管理',
+      icon: lucide.cpu,
       width: 590,
       body: Column(
         mainAxisSize: MainAxisSize.min,
@@ -570,9 +729,12 @@ class _ModelsDialogState extends State<ModelsDialog> {
         ],
       ),
       actions: [
-        PressButton(
-          '刷新状态',
-          action: state.ready && state.busy != 'model' ? () => unawaited(_refresh()) : null,
+        FButton(
+          mainAxisSize: .min,
+          variant: .secondary,
+          size: .sm,
+          child: Text('刷新状态'),
+          onPress: state.ready && state.busy != 'model' ? () => unawaited(_refresh()) : null,
         ),
       ],
     ),
@@ -805,6 +967,7 @@ class _EditorDialogState extends State<EditorDialog> {
   @override
   Widget build(BuildContext context) => DialogFrame(
     title: _working && _pages.isNotEmpty ? '字幕编辑 · 处理中…' : '字幕编辑',
+    icon: lucide.file_pen_line,
     width: 900,
     body: SizedBox(
       height: 520,
@@ -815,7 +978,14 @@ class _EditorDialogState extends State<EditorDialog> {
                 children: [
                   Text(_loadError!, maxLines: 4, overflow: TextOverflow.ellipsis),
                   const SizedBox(height: 12),
-                  PressButton('重新读取', icon: Icons.refresh, action: _readSource),
+                  FButton(
+                    mainAxisSize: .min,
+                    variant: .secondary,
+                    size: .sm,
+                    prefix: Icon(Icons.refresh),
+                    child: Text('重新读取'),
+                    onPress: _readSource,
+                  ),
                 ],
               ),
             )
@@ -832,13 +1002,21 @@ class _EditorDialogState extends State<EditorDialog> {
                   runSpacing: 6,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    PressButton(
-                      '上一页',
-                      action: !_working && _page > 0 ? () => _go(_page - 1) : null,
+                    FButton(
+                      mainAxisSize: .min,
+                      variant: .outline,
+                      size: .sm,
+                      prefix: Icon(Icons.chevron_left),
+                      child: Text('上一页'),
+                      onPress: !_working && _page > 0 ? () => _go(_page - 1) : null,
                     ),
-                    PressButton(
-                      '下一页',
-                      action: !_working && _page + 1 < _pages.length ? () => _go(_page + 1) : null,
+                    FButton(
+                      mainAxisSize: .min,
+                      variant: .outline,
+                      size: .sm,
+                      prefix: Icon(Icons.chevron_right),
+                      child: Text('下一页'),
+                      onPress: !_working && _page + 1 < _pages.length ? () => _go(_page + 1) : null,
                     ),
                     SizedBox(
                       width: 56,
@@ -868,7 +1046,13 @@ class _EditorDialogState extends State<EditorDialog> {
                         onSubmitted: (_) => _findNext(),
                       ),
                     ),
-                    PressButton('查找下一个', quiet: true, action: _working ? null : _findNext),
+                    FButton(
+                      mainAxisSize: .min,
+                      variant: .ghost,
+                      size: .sm,
+                      child: Text('查找下一个'),
+                      onPress: _working ? null : _findNext,
+                    ),
                   ],
                 ),
                 const SizedBox(height: 9),
@@ -891,7 +1075,7 @@ class _EditorDialogState extends State<EditorDialog> {
                       textAlignVertical: TextAlignVertical.top,
                       style: const TextStyle(
                         fontFamily: 'Consolas',
-                        fontFamilyFallback: ['Microsoft YaHei UI'],
+                        fontFamilyFallback: ['Microsoft YaHei UI', 'Microsoft YaHei', 'Segoe UI'],
                       ),
                       decoration: InputDecoration(
                         labelText: '当前页字幕',
@@ -925,23 +1109,45 @@ class _EditorDialogState extends State<EditorDialog> {
             ),
     ),
     actions: [
-      PressButton(
-        '时间偏移',
-        quiet: true,
-        action: _disabled
-            ? null
-            : () async {
-                final offset = await readOffset(context);
-                if (offset != null && mounted) await _analyze(_all(), rebuild: true, shift: offset);
-              },
+      Builder(
+        builder: (source) => FButton(
+          mainAxisSize: .min,
+          variant: .ghost,
+          size: .sm,
+          prefix: Icon(Icons.schedule_rounded),
+          child: Text('时间偏移'),
+          onPress: _disabled
+              ? null
+              : () async {
+                  final offset = await readOffset(context, source: source);
+                  if (offset != null && mounted) {
+                    await _analyze(_all(), rebuild: true, shift: offset);
+                  }
+                },
+        ),
       ),
-      PressButton(
-        '检查全文',
-        quiet: true,
-        action: _disabled ? null : () => unawaited(_analyze(_all(), check: true)),
+      FButton(
+        mainAxisSize: .min,
+        variant: .ghost,
+        size: .sm,
+        child: Text('检查全文'),
+        onPress: _disabled ? null : () => unawaited(_analyze(_all(), check: true)),
       ),
-      PressButton('应用到预览', action: _disabled ? null : () => unawaited(_apply(false))),
-      PressButton('保存字幕', filled: true, action: _disabled ? null : () => unawaited(_apply(true))),
+      FButton(
+        mainAxisSize: .min,
+        variant: .secondary,
+        size: .sm,
+        child: Text('应用到预览'),
+        onPress: _disabled ? null : () => unawaited(_apply(false)),
+      ),
+      FButton(
+        mainAxisSize: .min,
+        variant: .primary,
+        size: .md,
+        prefix: Icon(Icons.save_outlined),
+        child: Text('保存字幕'),
+        onPress: _disabled ? null : () => unawaited(_apply(true)),
+      ),
     ],
   );
 }
@@ -1010,6 +1216,7 @@ class _PauseDialogState extends State<PauseDialog> {
     },
     child: DialogFrame(
       title: "确认嵌入字幕 · ${widget.request['file_name']}",
+      icon: lucide.file_text,
       width: 850,
       dismiss: false,
       body: SizedBox(
@@ -1024,12 +1231,26 @@ class _PauseDialogState extends State<PauseDialog> {
         ),
       ),
       actions: [
-        PressButton('停止任务', quiet: true, action: _sending ? null : () => unawaited(_send('stop'))),
-        PressButton('跳过，保留外挂 SRT', action: _sending ? null : () => unawaited(_send('skip'))),
-        PressButton(
-          '确认嵌入',
-          filled: true,
-          action: _sending ? null : () => unawaited(_send('embed')),
+        FButton(
+          mainAxisSize: .min,
+          variant: .destructive,
+          size: .sm,
+          child: Text('停止任务'),
+          onPress: _sending ? null : () => unawaited(_send('stop')),
+        ),
+        FButton(
+          mainAxisSize: .min,
+          variant: .secondary,
+          size: .sm,
+          child: Text('跳过，保留外挂 SRT'),
+          onPress: _sending ? null : () => unawaited(_send('skip')),
+        ),
+        FButton(
+          mainAxisSize: .min,
+          variant: .primary,
+          size: .md,
+          child: Text('确认嵌入'),
+          onPress: _sending ? null : () => unawaited(_send('embed')),
         ),
       ],
     ),
@@ -1109,6 +1330,7 @@ class _MediaDialogState extends State<MediaDialog> {
   @override
   Widget build(BuildContext context) => DialogFrame(
     title: widget.embed ? '嵌入字幕' : '提取字幕',
+    icon: widget.embed ? lucide.folder_input : lucide.folder_output,
     body: SizedBox(
       height: 345,
       child: Column(
@@ -1117,16 +1339,31 @@ class _MediaDialogState extends State<MediaDialog> {
             ListTile(
               dense: true,
               title: Text(_video ?? '请选择视频'),
-              trailing: PressButton('选择视频', action: () => unawaited(_pick(true))),
+              trailing: FButton(
+                mainAxisSize: .min,
+                variant: .secondary,
+                size: .sm,
+                child: Text('选择视频'),
+                onPress: () => unawaited(_pick(true)),
+              ),
             ),
             ListTile(
               dense: true,
               title: Text(_subtitle ?? '请选择字幕'),
-              trailing: PressButton('选择字幕', action: () => unawaited(_pick(false))),
+              trailing: FButton(
+                mainAxisSize: .min,
+                variant: .secondary,
+                size: .sm,
+                child: Text('选择字幕'),
+                onPress: () => unawaited(_pick(false)),
+              ),
             ),
-            PressButton(
-              '添加到列表',
-              action: _video != null && _subtitle != null
+            FButton(
+              mainAxisSize: .min,
+              variant: .secondary,
+              size: .sm,
+              child: Text('添加到列表'),
+              onPress: _video != null && _subtitle != null
                   ? () => setState(() {
                       if (!_entries.any((entry) => entry[0] == _video))
                         _entries.add([_video!, _subtitle!]);
@@ -1137,7 +1374,13 @@ class _MediaDialogState extends State<MediaDialog> {
           ] else
             Row(
               children: [
-                PressButton('选择视频', action: () => unawaited(_pick(true))),
+                FButton(
+                  mainAxisSize: .min,
+                  variant: .secondary,
+                  size: .sm,
+                  child: Text('选择视频'),
+                  onPress: () => unawaited(_pick(true)),
+                ),
                 Checkbox(value: _convert, onChanged: (value) => setState(() => _convert = value!)),
                 const Text('提取后转为 MP4'),
               ],
@@ -1165,15 +1408,20 @@ class _MediaDialogState extends State<MediaDialog> {
       ),
     ),
     actions: [
-      PressButton(
-        '清空',
-        quiet: true,
-        action: _entries.isEmpty ? null : () => setState(_entries.clear),
+      FButton(
+        mainAxisSize: .min,
+        variant: .ghost,
+        size: .sm,
+        prefix: Icon(Icons.delete_outline_rounded),
+        child: Text('清空'),
+        onPress: _entries.isEmpty ? null : () => setState(_entries.clear),
       ),
-      PressButton(
-        '开始',
-        filled: true,
-        action: _entries.isEmpty || _starting ? null : () => unawaited(_start()),
+      FButton(
+        mainAxisSize: .min,
+        variant: .primary,
+        size: .md,
+        child: Text('开始'),
+        onPress: _entries.isEmpty || _starting ? null : () => unawaited(_start()),
       ),
     ],
   );
@@ -1246,16 +1494,21 @@ class _RecordsDialogState extends State<RecordsDialog> {
     final cache = widget.cache;
     final working = _working;
     // Capture labels and selection for lazy builders on the outgoing page.
-    final visible = all.skip(_page * 50).take(50).map((item) {
-      final key = (cache ? array(item).first : item).toString();
-      final label = cache ? array(item).last.toString() : basename(key);
-      return (key, label, _selected.contains(key));
-    }).toList(growable: false);
+    final visible = all
+        .skip(_page * 50)
+        .take(50)
+        .map((item) {
+          final key = (cache ? array(item).first : item).toString();
+          final label = cache ? array(item).last.toString() : basename(key);
+          return (key, label, _selected.contains(key));
+        })
+        .toList(growable: false);
     final message = _error ?? (working ? '正在读取…' : '暂无记录');
     return ListenableBuilder(
       listenable: state,
       builder: (context, _) => DialogFrame(
         title: "${widget.cache ? '翻译缓存' : '处理历史'} · ${all.length} 条",
+        icon: lucide.history,
         body: SizedBox(
           height: 390,
           child: Column(
@@ -1264,21 +1517,10 @@ class _RecordsDialogState extends State<RecordsDialog> {
                 Stack(
                   children: [
                     Positioned.fill(
-                      child: TweenAnimationBuilder<double>(
-                        tween: Tween(end: _group == 'done' ? 0.0 : 1.0),
-                        duration: _Motion.duration(
-                          context,
-                          _Motion.content,
-                        ),
-                        curve: Curves.easeOutBack,
-                        builder: (context, position, child) {
-                          if (!_Motion.enabled(context)) position = _group == 'done' ? 0 : 1;
-                          final stretch = math.sin(math.pi * position.clamp(0.0, 1.0));
-                          return Align(
-                            alignment: Alignment(position * 2 - 1, 0),
-                            child: Transform.scale(scaleX: 1 + .08 * stretch, child: child),
-                          );
-                        },
+                      child: AnimatedAlign(
+                        duration: _Motion.duration(context, _Motion.content),
+                        curve: _Motion.settle,
+                        alignment: _group == 'done' ? Alignment.centerLeft : Alignment.centerRight,
                         child: FractionallySizedBox(
                           widthFactor: .5,
                           heightFactor: 1,
@@ -1286,9 +1528,7 @@ class _RecordsDialogState extends State<RecordsDialog> {
                             padding: const EdgeInsets.all(1),
                             child: DecoratedBox(
                               decoration: BoxDecoration(
-                                color: Theme.of(context)
-                                    .colorScheme
-                                    .secondaryContainer,
+                                color: Theme.of(context).colorScheme.primary.withValues(alpha: .12),
                                 borderRadius: BorderRadius.circular(100),
                               ),
                             ),
@@ -1297,10 +1537,9 @@ class _RecordsDialogState extends State<RecordsDialog> {
                       ),
                     ),
                     SegmentedButton<String>(
+                      expandedInsets: EdgeInsets.zero,
                       style: const ButtonStyle(
-                        backgroundColor: WidgetStatePropertyAll(
-                          Colors.transparent,
-                        ),
+                        backgroundColor: WidgetStatePropertyAll(Colors.transparent),
                       ),
                       segments: const [
                         ButtonSegment(value: 'done', label: Text('已完成')),
@@ -1345,10 +1584,7 @@ class _RecordsDialogState extends State<RecordsDialog> {
                                 dense: true,
                                 controlAffinity: ListTileControlAffinity.leading,
                                 value: selected,
-                                title: Tooltip(
-                                  message: key,
-                                  child: Text(label),
-                                ),
+                                title: Tooltip(message: key, child: Text(label)),
                                 onChanged: working
                                     ? null
                                     : (checked) => setState(() {
@@ -1367,9 +1603,13 @@ class _RecordsDialogState extends State<RecordsDialog> {
               Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  PressButton(
-                    '上一页',
-                    action: _page > 0
+                  FButton(
+                    mainAxisSize: .min,
+                    variant: .outline,
+                    size: .sm,
+                    prefix: Icon(Icons.chevron_left),
+                    child: Text('上一页'),
+                    onPress: !working && _page > 0
                         ? () => setState(() {
                             _page--;
                             _direction = -1;
@@ -1380,9 +1620,13 @@ class _RecordsDialogState extends State<RecordsDialog> {
                     padding: const EdgeInsets.symmetric(horizontal: 9),
                     child: Text('第 ${_page + 1} / $pages 页'),
                   ),
-                  PressButton(
-                    '下一页',
-                    action: _page + 1 < pages
+                  FButton(
+                    mainAxisSize: .min,
+                    variant: .outline,
+                    size: .sm,
+                    prefix: Icon(Icons.chevron_right),
+                    child: Text('下一页'),
+                    onPress: !working && _page + 1 < pages
                         ? () => setState(() {
                             _page++;
                             _direction = 1;
@@ -1396,16 +1640,21 @@ class _RecordsDialogState extends State<RecordsDialog> {
         ),
         actions: [
           if (widget.cache)
-            PressButton(
-              '清空缓存',
-              quiet: true,
-              action: state.idle && !_working && all.isNotEmpty
+            FButton(
+              mainAxisSize: .min,
+              variant: .destructive,
+              size: .sm,
+              child: Text('清空缓存'),
+              onPress: state.idle && !_working && all.isNotEmpty
                   ? () => unawaited(_remove(clear: true))
                   : null,
             ),
-          PressButton(
-            _group == 'ignored' ? '恢复选中' : '删除选中',
-            action: state.idle && !_working && _selected.isNotEmpty
+          FButton(
+            mainAxisSize: .min,
+            variant: .secondary,
+            size: .sm,
+            child: Text(_group == 'ignored' ? '恢复选中' : '删除选中'),
+            onPress: state.idle && !_working && _selected.isNotEmpty
                 ? () => unawaited(_remove())
                 : null,
           ),
@@ -1430,6 +1679,7 @@ class ResultsDialog extends StatelessWidget {
     ];
     return DialogFrame(
       title: '最近一轮处理结果',
+      icon: lucide.clipboard_check,
       width: 760,
       body: Column(
         mainAxisSize: MainAxisSize.min,
@@ -1467,7 +1717,10 @@ class ResultsDialog extends StatelessWidget {
                     for (final output in array(row['outputs']))
                       SelectableText('输出  $output', style: theme.textTheme.bodySmall),
                     if (reason.isNotEmpty)
-                      SelectableText(reason, style: theme.textTheme.bodySmall?.copyWith(color: color)),
+                      SelectableText(
+                        reason,
+                        style: theme.textTheme.bodySmall?.copyWith(color: color),
+                      ),
                   ],
                 );
               },

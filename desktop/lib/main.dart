@@ -5,11 +5,15 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
 
+import 'package:animated_flip_counter/animated_flip_counter.dart';
 import 'package:animations/animations.dart' as transitions;
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart' as fx;
+import 'package:flutter_lucide_animated/flutter_lucide_animated.dart' as lucide;
+import 'package:forui/forui.dart'
+    show FAccessibility, FButton, FColors, FTheme, FThemeData, FThemeMotion, FTypeface, FTypography;
 import 'package:local_notifier/local_notifier.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
@@ -24,6 +28,13 @@ part 'motion.dart';
 part 'job_queue.dart';
 
 const title = '本地字幕生成工具';
+
+// Windows resolves missing CJK glyphs one character at a time. Without an
+// explicit Simplified Chinese family, Forui's bundled Inter falls back to a mix
+// of Japanese and Chinese faces with different weights, which breaks strokes at
+// UI sizes. Every Material and Forui text token is pinned to this stack.
+const _uiFontFamily = 'Microsoft YaHei UI';
+const _uiFontFallback = ['Microsoft YaHei', 'Segoe UI', 'Segoe UI Emoji'];
 
 typedef _Appearance = ({ThemeMode mode, Color? accent});
 
@@ -89,9 +100,11 @@ class DesktopState extends ChangeNotifier
 
   void _syncSelection() {
     if (busy == 'pipeline') {
-      unawaited(run(() async {
-        await call('change_queue', ['unchecked', queue.unchecked]);
-      }));
+      unawaited(
+        run(() async {
+          await call('change_queue', ['unchecked', queue.unchecked]);
+        }),
+      );
     }
   }
 
@@ -106,7 +119,8 @@ class DesktopState extends ChangeNotifier
   Json models = {};
   Json results = {};
   String hold = 'running';
-  bool get canPause => ready && pause == null && const {'pipeline', 'embed', 'extract'}.contains(busy);
+  bool get canPause =>
+      ready && pause == null && const {'pipeline', 'embed', 'extract'}.contains(busy);
   String get displayStatus => switch (hold) {
     'pending' => '正在暂停',
     'paused' => '已暂停',
@@ -222,6 +236,9 @@ class DesktopState extends ChangeNotifier
       }
       ready = true;
       status = '就绪';
+      // Optional tray and notification setup must not keep the dashboard disabled.
+      themeUpdates.refresh();
+      notifyListeners();
       log('应用就绪');
       if (queue.jobs.isNotEmpty) log('已恢复 ${queue.jobs.length} 个队列文件，等待手动开始');
       for (final warning in array(initial['warnings'])) {
@@ -255,13 +272,14 @@ class DesktopState extends ChangeNotifier
         log('通知初始化失败：$error', 'WARNING');
       }
     } catch (error) {
+      ready = false;
       status = '启动失败';
       overallDetail = _errorText(error);
       log(overallDetail, 'ERROR');
       await backend?.close();
+      themeUpdates.refresh();
+      notifyListeners();
     }
-    themeUpdates.refresh();
-    notifyListeners();
   }
 
   Future<dynamic> call(String command, [List<dynamic> args = const []]) =>
@@ -399,7 +417,16 @@ class DesktopState extends ChangeNotifier
   void _handle(Json event) {
     switch (event['type']) {
       case 'queue':
-        queue.replace(event['jobs']);
+        if (event['removed'] case final String path) {
+          queue.removeCompleted(path);
+        } else if (event['jobs'] is List) {
+          queue.replace(event['jobs']);
+        }
+        return;
+      case 'file_started':
+      case 'file_waiting':
+      case 'file_failed':
+        queue.updateActivity(event['type'] as String, event['path'] as String);
         return;
       case 'results':
         results = object(event['summary']);
@@ -527,7 +554,9 @@ class DesktopState extends ChangeNotifier
             : event['failed'] == true
             ? '有失败'
             : '完成';
-        if (_awaitingResult && event['stopped'] == false && event['failed'] == false &&
+        if (_awaitingResult &&
+            event['stopped'] == false &&
+            event['failed'] == false &&
             (busy != 'pipeline' || (event['files'] as num? ?? 0) > 0)) {
           completion = Object();
         }
@@ -819,16 +848,24 @@ class SubtitleApp extends StatelessWidget {
     Color? parse(String key) => _parseHexColor(colors[key]);
     final dark = brightness == Brightness.dark;
 
+    final seed = parse('accent');
     var scheme =
         ColorScheme.fromSeed(
-          seedColor: parse('accent') ?? const Color(0xff326450),
+          seedColor: seed ?? const Color(0xff00776b),
           brightness: brightness,
         ).copyWith(
-          surface: parse('bg') ?? (dark ? const Color(0xff111514) : const Color(0xfff3f6f5)),
-          surfaceContainerLow: parse('card') ?? (dark ? const Color(0xff1c2220) : Colors.white),
-          onSurface: parse('text'),
-          onSurfaceVariant: parse('text_sec'),
-          outlineVariant: parse('border'),
+          primary: seed != null
+              ? null
+              : dark
+              ? const Color(0xff66dbbf)
+              : const Color(0xff007465),
+          surface: parse('bg') ?? (dark ? const Color(0xff10171c) : const Color(0xfff1f5f7)),
+          surfaceContainerLow: parse('card') ?? (dark ? const Color(0xff1a242b) : Colors.white),
+          onSurface: parse('text') ?? (dark ? const Color(0xffe5edf1) : const Color(0xff182e36)),
+          onSurfaceVariant:
+              parse('text_sec') ?? (dark ? const Color(0xffa5b8c2) : const Color(0xff536b77)),
+          outlineVariant:
+              parse('border') ?? (dark ? const Color(0xff394951) : const Color(0xffd4dfe4)),
           error: parse('danger'),
         );
     if (state.appearance.accent case final accent?) {
@@ -848,17 +885,109 @@ class SubtitleApp extends StatelessWidget {
     return ThemeData(
       colorScheme: scheme,
       useMaterial3: true,
-      fontFamily: 'Microsoft YaHei UI',
+      fontFamily: _uiFontFamily,
+      fontFamilyFallback: _uiFontFallback,
       visualDensity: VisualDensity.compact,
-      dividerTheme: DividerThemeData(color: scheme.outlineVariant.withValues(alpha: .55)),
+      dividerTheme: DividerThemeData(color: scheme.outlineVariant.withValues(alpha: .65)),
+      checkboxTheme: CheckboxThemeData(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(5)),
+        side: BorderSide(color: scheme.onSurfaceVariant.withValues(alpha: .6), width: 1.5),
+      ),
+      tooltipTheme: TooltipThemeData(
+        waitDuration: const Duration(milliseconds: 480),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: dark ? const Color(0xff22313a) : const Color(0xff263a44),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: Colors.white.withValues(alpha: .10)),
+          boxShadow: const [
+            BoxShadow(color: Color(0x33000000), blurRadius: 12, offset: Offset(0, 4)),
+          ],
+        ),
+        textStyle: const TextStyle(
+          fontFamily: _uiFontFamily,
+          fontFamilyFallback: _uiFontFallback,
+          fontSize: 12,
+          height: 1.4,
+          color: Color(0xffeef4f7),
+        ),
+      ),
+      scrollbarTheme: ScrollbarThemeData(
+        thickness: const WidgetStatePropertyAll(6),
+        radius: const Radius.circular(3),
+        crossAxisMargin: 2,
+        interactive: true,
+        thumbColor: WidgetStateProperty.resolveWith(
+          (states) => scheme.onSurfaceVariant.withValues(
+            alpha: states.contains(WidgetState.hovered) || states.contains(WidgetState.dragged)
+                ? .55
+                : .28,
+          ),
+        ),
+        trackColor: const WidgetStatePropertyAll(Colors.transparent),
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: TextButton.styleFrom(
+          disabledForegroundColor: scheme.onSurface.withValues(alpha: dark ? .46 : .42),
+        ),
+      ),
       inputDecorationTheme: InputDecorationTheme(
         border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+        hintStyle: TextStyle(
+          fontFamily: _uiFontFamily,
+          fontFamilyFallback: _uiFontFallback,
+          color: scheme.onSurfaceVariant.withValues(alpha: .8),
+          fontSize: 14,
+        ),
+        prefixIconColor: scheme.primary,
         enabledBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(10),
           borderSide: BorderSide(color: scheme.outlineVariant),
         ),
         isDense: true,
         contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+      ),
+    );
+  }
+
+  FThemeData _controls(ColorScheme scheme) {
+    final base = scheme.brightness == Brightness.dark ? FColors.neutralDark : FColors.neutralLight;
+    final type = FTypography.inherit(colors: base, touch: false);
+    TextStyle font(TextStyle style) =>
+        style.copyWith(fontFamily: _uiFontFamily, fontFamilyFallback: _uiFontFallback);
+    FTypeface face(FTypeface source) => FTypeface(
+      fontFamily: _uiFontFamily,
+      fontFamilyFallback: _uiFontFallback,
+      xs3: font(source.xs3),
+      xs2: font(source.xs2),
+      xs: font(source.xs),
+      sm: font(source.sm),
+      md: font(source.md),
+      lg: font(source.lg),
+      xl: font(source.xl),
+      xl2: font(source.xl2),
+      xl3: font(source.xl3),
+      xl4: font(source.xl4),
+      xl5: font(source.xl5),
+      xl6: font(source.xl6),
+      xl7: font(source.xl7),
+      xl8: font(source.xl8),
+    );
+    return FThemeData(
+      touch: false,
+      typography: FTypography(display: face(type.display), body: face(type.body)),
+      colors: base.copyWith(
+        primary: scheme.primary,
+        primaryForeground: scheme.onPrimary,
+        secondary: Color.alphaBlend(
+          scheme.primary.withValues(alpha: .12),
+          scheme.surfaceContainerLow,
+        ),
+        secondaryForeground: scheme.onSurface,
+        foreground: scheme.onSurface,
+        card: scheme.surfaceContainerLow,
+        border: scheme.outlineVariant,
+        destructive: scheme.error,
       ),
     );
   }
@@ -870,19 +999,46 @@ class SubtitleApp extends StatelessWidget {
       final reduced = reduceMotion || MediaQuery.disableAnimationsOf(context);
       final app = ListenableBuilder(
         listenable: state.themeUpdates,
-        child: ListenableBuilder(listenable: state, builder: (_, _) => Dashboard(state: state)),
-        builder: (context, home) => MaterialApp(
-          title: title,
-          debugShowCheckedModeBanner: false,
-          navigatorKey: state.navigator,
-          scaffoldMessengerKey: state.messenger,
-          theme: _theme(Brightness.light, 'light'),
-          darkTheme: _theme(Brightness.dark, 'dark'),
-          themeMode: state.appearance.mode,
-          themeAnimationDuration: reduced ? Duration.zero : _Motion.surface,
-          themeAnimationCurve: _Motion.standard,
-          home: home,
+        child: ListenableBuilder(
+          listenable: state,
+          builder: (_, _) => Dashboard(state: state),
         ),
+        builder: (context, home) {
+          final light = _theme(Brightness.light, 'light');
+          final dark = _theme(Brightness.dark, 'dark');
+          late final lightControls = _controls(light.colorScheme);
+          late final darkControls = _controls(dark.colorScheme);
+          return MaterialApp(
+            title: title,
+            debugShowCheckedModeBanner: false,
+            navigatorKey: state.navigator,
+            scaffoldMessengerKey: state.messenger,
+            theme: light,
+            darkTheme: dark,
+            builder: (context, child) {
+              final isDark = Theme.of(context).brightness == Brightness.dark;
+              return FTheme(
+                data: isDark ? darkControls : lightControls,
+                // MaterialApp already cross-fades ThemeData. Letting Forui run
+                // a second, delayed tween made buttons keep the old mode's
+                // colors after the rest of the UI had switched. Jump together.
+                motion: const FThemeMotion(duration: Duration.zero, curve: Curves.linear),
+                accessibility: reduced
+                    ? FAccessibility(
+                        motion: .disabled,
+                        accessibleNavigation: MediaQuery.accessibleNavigationOf(context),
+                        focusHighlight: true,
+                      )
+                    : null,
+                child: child!,
+              );
+            },
+            themeMode: state.appearance.mode,
+            themeAnimationDuration: reduced ? Duration.zero : _Motion.surface,
+            themeAnimationCurve: _Motion.standard,
+            home: home,
+          );
+        },
       );
       // Resizing updates constraints and media data without regenerating both themes.
       return Builder(

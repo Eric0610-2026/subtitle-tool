@@ -16,8 +16,13 @@ dependencies:
   window_manager: ^0.5.1
   animations: ^3.0.0
   flutter_animate: ^4.5.2
+  animated_flip_counter: ^0.3.4
+  flutter_lucide_animated: ^0.0.4
+  forui: 0.28.1
 dev_dependencies:
   flutter_test:
+    sdk: flutter
+  integration_test:
     sdk: flutter
 flutter:
   uses-material-design: true
