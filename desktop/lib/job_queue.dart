@@ -181,7 +181,7 @@ class _QueueListState extends State<_QueueList> with TickerProviderStateMixin {
   void _syncRows() {
     final previous = _paths;
     _paths = queue.paths;
-    if (!_Motion.enabled(context)) {
+    if (!DesktopMotion.enabled(context)) {
       _clearExits();
       _enterFrom = null;
       _rows = queue.jobs;
@@ -218,9 +218,9 @@ class _QueueListState extends State<_QueueList> with TickerProviderStateMixin {
   }
 
   void _animateExit(List<String> paths) {
-    final controller = AnimationController(vsync: this, duration: _Motion.content);
+    final controller = AnimationController(vsync: this, duration: DesktopMotion.content);
     _controllers.add(controller);
-    final size = controller.drive(CurveTween(curve: _Motion.standard.flipped));
+    final size = controller.drive(CurveTween(curve: DesktopMotion.standard.flipped));
     for (final path in paths) {
       _exits[path] = size;
     }
@@ -267,7 +267,7 @@ class _QueueListState extends State<_QueueList> with TickerProviderStateMixin {
       child: _QueueTile(state: widget.state, job: job, index: index),
     );
     if (exit == null) {
-      return _MotionReveal(
+      return MotionReveal(
         key: ValueKey(path),
         onMount: _enterFrom?.contains(path) == false,
         initialOpacity: .65,
@@ -300,7 +300,7 @@ class _QueueListState extends State<_QueueList> with TickerProviderStateMixin {
       54.0,
       (line(text.bodyMedium!) + line(text.bodySmall!) + 16).ceilToDouble(),
     );
-    final enabled = _Motion.enabled(context);
+    final enabled = DesktopMotion.enabled(context);
     final shrinking = _exits.isNotEmpty;
     // Only the row constraints change during removal. Reuse the visible children
     // on each tick and release them as soon as that snapshot is replaced.
@@ -334,12 +334,16 @@ class _QueueListState extends State<_QueueList> with TickerProviderStateMixin {
       IgnorePointer(
         ignoring: _paths.isNotEmpty,
         child: AnimatedSwitcher(
-          key: ValueKey(_Motion.enabled(context)),
-          duration: _Motion.duration(context, _Motion.content),
-          reverseDuration: _Motion.duration(context, _Motion.feedback),
-          transitionBuilder: _fadeScale,
+          key: ValueKey(DesktopMotion.enabled(context)),
+          duration: DesktopMotion.duration(context, DesktopMotion.content),
+          reverseDuration: DesktopMotion.duration(context, DesktopMotion.feedback),
+          transitionBuilder: fadeScale,
           child: _paths.isEmpty
-              ? const _Empty(icon: lucide.folder_up, title: '拖入视频、音频或文件夹', detail: '也可以点击上方的“添加文件”')
+              ? const DesktopEmpty(
+                  icon: lucide.folder_up,
+                  title: '拖入视频、音频或文件夹',
+                  detail: '也可以点击上方的“添加文件”',
+                )
               : const SizedBox.shrink(),
         ),
       ),

@@ -1,7 +1,10 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.IO;
 using System.Windows.Forms;
+
+[assembly: System.Reflection.AssemblyTitle("本地字幕生成工具")]
+[assembly: System.Reflection.AssemblyProduct("本地字幕生成工具")]
 
 internal static class Launcher
 {

@@ -1,93 +1,5 @@
 part of 'main.dart';
 
-class DialogFrame extends StatelessWidget {
-  const DialogFrame({
-    super.key,
-    required this.title,
-    required this.body,
-    this.actions = const [],
-    this.width = 680,
-    this.dismiss = true,
-    this.icon,
-  });
-  final String title;
-  final Widget body;
-  final List<Widget> actions;
-  final double width;
-  final bool dismiss;
-  final lucide.LucideAnimatedIconData? icon;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    return Dialog(
-      backgroundColor: colors.surfaceContainerLow,
-      insetAnimationDuration: _Motion.duration(context, _Motion.feedback),
-      insetAnimationCurve: _Motion.standard,
-      insetPadding: const EdgeInsets.all(28),
-      clipBehavior: Clip.antiAlias,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(18),
-        side: BorderSide(color: colors.outlineVariant.withValues(alpha: .68)),
-      ),
-      child: SizedBox(
-        width: width,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(18, 11, 8, 10),
-              child: Row(
-                children: [
-                  if (icon case final icon?) ...[
-                    Container(
-                      padding: const EdgeInsets.all(6),
-                      decoration: BoxDecoration(
-                        color: colors.primary.withValues(alpha: .10),
-                        borderRadius: BorderRadius.circular(9),
-                      ),
-                      child: _MotionIcon(icon, color: colors.primary, size: 18),
-                    ),
-                    const SizedBox(width: 10),
-                  ],
-                  Expanded(
-                    child: Text(
-                      title,
-                      style: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  if (dismiss)
-                    FButton.icon(
-                      variant: .ghost,
-                      size: .sm,
-                      onPress: () => Navigator.maybePop(context),
-                      semanticsLabel: '关闭',
-                      semanticsTooltip: '关闭',
-                      child: const Icon(Icons.close, size: 18),
-                    ),
-                ],
-              ),
-            ),
-            const Divider(height: 1),
-            Flexible(
-              child: Padding(padding: const EdgeInsets.all(16), child: body),
-            ),
-            if (actions.isNotEmpty) ...[
-              const Divider(height: 1),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                child: OverflowBar(alignment: MainAxisAlignment.end, spacing: 5, children: actions),
-              ),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-}
-
 Future<double?> readOffset(BuildContext context, {BuildContext? source}) =>
     showMotionDialog<double>(context, const _OffsetDialog(), source: source);
 
@@ -161,7 +73,7 @@ class _CorrectionDialogState extends State<_CorrectionDialog> {
         children: [
           Text('仅对勾选的 ${widget.count} 个文件生效，不改变默认识别语言。'),
           const SizedBox(height: 12),
-          _SelectMenu<String>(
+          DesktopSelect<String>(
             label: '原声语言',
             value: _language,
             options: {
@@ -341,7 +253,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
     };
     final current = _values[key]?.toString();
     if (current != null && !languages.containsKey(current)) languages[current] = current;
-    return _SelectMenu<String>(
+    return DesktopSelect<String>(
       value: current,
       label: label,
       options: languages,
@@ -429,9 +341,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
           if (_error case final error?)
             Text(
               error,
-              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                color: Theme.of(context).colorScheme.error,
-              ),
+              style: Theme.of(context).textTheme.bodyMedium
+                  ?.copyWith(color: Theme.of(context).colorScheme.error),
             ),
         ],
       ),
@@ -499,12 +410,12 @@ class _AppearanceDialogState extends State<_AppearanceDialog> {
 
   late _Appearance _draft = widget.state.appearance;
   late final _hex = TextEditingController(
-    text: _draft.accent == null ? '' : _formatHexColor(_draft.accent!),
+    text: _draft.accent == null ? '' : formatHexColor(_draft.accent!),
   );
   bool _saving = false;
   String? _error;
 
-  bool get _invalidHex => _hex.text.trim().isNotEmpty && _parseHexColor(_hex.text) == null;
+  bool get _invalidHex => _hex.text.trim().isNotEmpty && parseHexColor(_hex.text) == null;
 
   @override
   void dispose() {
@@ -521,7 +432,7 @@ class _AppearanceDialogState extends State<_AppearanceDialog> {
   }
 
   void _selectAccent(Color? color) {
-    final text = color == null ? '' : _formatHexColor(color);
+    final text = color == null ? '' : formatHexColor(color);
     _hex.value = TextEditingValue(
       text: text,
       selection: TextSelection.collapsed(offset: text.length),
@@ -530,7 +441,7 @@ class _AppearanceDialogState extends State<_AppearanceDialog> {
   }
 
   void _changeHex(String value) {
-    final color = _parseHexColor(value);
+    final color = parseHexColor(value);
     if (color != null || value.trim().isEmpty) {
       _preview((mode: _draft.mode, accent: color));
     } else {
@@ -568,7 +479,7 @@ class _AppearanceDialogState extends State<_AppearanceDialog> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _SelectMenu<ThemeMode>(
+            DesktopSelect<ThemeMode>(
               value: _draft.mode,
               label: '界面模式',
               options: const {
@@ -611,9 +522,8 @@ class _AppearanceDialogState extends State<_AppearanceDialog> {
             if (_error case final error?)
               Text(
                 error,
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                  color: Theme.of(context).colorScheme.error,
-                ),
+                style: Theme.of(context).textTheme.bodyMedium
+                    ?.copyWith(color: Theme.of(context).colorScheme.error),
               ),
           ],
         ),
@@ -991,7 +901,7 @@ class _EditorDialogState extends State<EditorDialog> {
             )
           : _pages.isEmpty
           ? Center(
-              child: _Motion.enabled(context)
+              child: DesktopMotion.enabled(context)
                   ? const CircularProgressIndicator(semanticsLabel: '正在读取…')
                   : const Text('正在读取…'),
             )
@@ -1028,7 +938,7 @@ class _EditorDialogState extends State<EditorDialog> {
                       ),
                     ),
                     Text('/ ${math.max(1, _pages.length)} 页'),
-                    _SelectMenu<int>(
+                    DesktopSelect<int>(
                       value: _size,
                       width: 56 + MediaQuery.textScalerOf(context).scale(14) * 5,
                       options: const {50: '50 段/页', 100: '100 段/页', 200: '200 段/页'},
@@ -1057,7 +967,7 @@ class _EditorDialogState extends State<EditorDialog> {
                 ),
                 const SizedBox(height: 9),
                 Expanded(
-                  child: _MotionReveal(
+                  child: MotionReveal(
                     onMount: true,
                     trigger: _page,
                     offset: Offset(_pageDirection * 8, 0),
@@ -1518,8 +1428,8 @@ class _RecordsDialogState extends State<RecordsDialog> {
                   children: [
                     Positioned.fill(
                       child: AnimatedAlign(
-                        duration: _Motion.duration(context, _Motion.content),
-                        curve: _Motion.settle,
+                        duration: DesktopMotion.duration(context, DesktopMotion.content),
+                        curve: DesktopMotion.settle,
                         alignment: _group == 'done' ? Alignment.centerLeft : Alignment.centerRight,
                         child: FractionallySizedBox(
                           widthFactor: .5,
@@ -1561,7 +1471,7 @@ class _RecordsDialogState extends State<RecordsDialog> {
                 height: 4,
                 child: _working
                     ? LinearProgressIndicator(
-                        value: _Motion.enabled(context) ? null : 1,
+                        value: DesktopMotion.enabled(context) ? null : 1,
                         semanticsLabel: '正在读取…',
                         semanticsValue: '进度未知',
                         borderRadius: BorderRadius.circular(4),
@@ -1570,7 +1480,7 @@ class _RecordsDialogState extends State<RecordsDialog> {
               ),
               Expanded(
                 child: ClipRect(
-                  child: _PageMotion(
+                  child: PageMotion(
                     direction: _direction,
                     placeholder: visible.isEmpty,
                     child: visible.isEmpty

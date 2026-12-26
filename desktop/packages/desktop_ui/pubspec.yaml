@@ -1,0 +1,15 @@
+name: desktop_ui
+description: Shared Flutter components and motion for the Windows media tools.
+publish_to: none
+version: 1.0.0
+environment:
+  sdk: ^3.13.0
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.13.0
+  animations: ^3.0.0
+  flutter_animate: ^4.5.2
+  animated_flip_counter: ^0.3.4
+  flutter_lucide_animated: ^0.0.4
+  forui: 0.28.1

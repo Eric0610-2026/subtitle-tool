@@ -10,7 +10,7 @@ packages:
     source: hosted
     version: "0.3.4"
   animations:
-    dependency: "direct main"
+    dependency: transitive
     description:
       name: animations
       sha256: "5ec868ffa78851e6f3f32e9377b780c7ae2087a5523d8b5e6df59bd8287ac5dd"
@@ -89,6 +89,13 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "0.7.1"
+  desktop_ui:
+    dependency: "direct main"
+    description:
+      path: "packages/desktop_ui"
+      relative: true
+    source: path
+    version: "1.0.0"
   fake_async:
     dependency: transitive
     description:
@@ -191,7 +198,7 @@ packages:
     source: sdk
     version: "0.0.0"
   flutter_animate:
-    dependency: "direct main"
+    dependency: transitive
     description:
       name: flutter_animate
       sha256: "7befe2d3252728afb77aecaaea1dec88a89d35b9b1d2eea6d04479e8af9117b5"
@@ -235,7 +242,7 @@ packages:
     source: sdk
     version: "0.0.0"
   forui:
-    dependency: "direct main"
+    dependency: transitive
     description:
       name: forui
       sha256: b9652d6bc56109bc3210dc94606b8ec7e3a8513bf583d23a452c02eb17fa8bb5
