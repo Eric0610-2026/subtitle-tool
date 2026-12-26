@@ -327,15 +327,9 @@ def translate_only(source_srt: Path, output_dir: Path, item: Path,
     else:
         cache_size = 0
         final_texts = [block.text for block in blocks]
-        # 标准 SRT 块结构（序号/时间/原文/译文），供预览表格解析；单语模式译文列即原文
-        preview_lines = []
-        for b, t in zip(blocks, final_texts):
-            preview_lines.append(str(b.index))
-            preview_lines.append(b.timing)
-            preview_lines.append(b.text)
-            preview_lines.append(t)
-            preview_lines.append("")
-        post({"type": "preview", "message": "\n".join(preview_lines), "paired_preview": True})
+        # 预览也会被分页编辑器另存，单语字幕必须保留原始换行且只出现一次。
+        preview = "\n\n".join(f"{b.index}\n{b.timing}\n{b.text}" for b in blocks)
+        post({"type": "preview", "message": preview, "paired_preview": False, "file": str(item)})
         post({"type": "log", "message": "AI 翻译已关闭，使用原文字幕嵌入", "level": "INFO"})
 
     if is_stopped and is_stopped():

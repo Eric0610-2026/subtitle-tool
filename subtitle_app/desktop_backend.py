@@ -3,6 +3,8 @@
 import json
 import logging
 import os
+import re
+import stat
 import sys
 import threading
 import time
@@ -21,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "subtitle_app" / "config.json"
 CACHE = "cache/.subtitle_translation_cache.json"
 MEDIA_EXTS = sorted((srt.VIDEO_EXTS - set(cfg.app.scan_skip_exts)) | srt.AUDIO_EXTS)
+_MEDIA_SUFFIXES = tuple(MEDIA_EXTS)
 SETTING_FIELDS = {
     "app": {"default_video_dir": "default_video_dir"},
     "whisper": {key: key for key in (
@@ -45,6 +48,18 @@ def _history_paths(values: list[str]) -> set[Path]:
     """历史写入时已保存完整路径，只有旧版相对路径需要再次解析。"""
     return {path if path.is_absolute() and ".." not in path.parts else path.resolve()
             for path in map(Path, values)}
+
+
+def _fallback_keys(blocks: list[str], rows) -> set[tuple[str, str]]:
+    """把翻译阶段的零基行号固定为编号和正文，偏移时间或增删其他段落后仍可定位。"""
+    keys = set()
+    for row in rows:
+        if type(row) is int:
+            if 0 <= row < len(blocks) and (key := srt.subtitle_fallback_key(blocks[row])):
+                keys.add(key)
+        elif isinstance(row, (list, tuple)) and len(row) == 2 and all(isinstance(v, str) for v in row):
+            keys.add(tuple(row))
+    return keys
 
 
 class RunResults:
@@ -99,6 +114,7 @@ class DesktopBackend:
         self.jobs = list(dict.fromkeys(path for path in paths
                                       if path.is_absolute() and path.suffix.lower() in MEDIA_EXTS))
         self.saved_jobs = tuple(self.jobs)
+        self.queue_deltas = False
         self.unchecked: set[Path] = set()
         self._queue_rows: dict[Path, dict] = {}
         self.resume = threading.Condition(self.lock)
@@ -127,6 +143,10 @@ class DesktopBackend:
             self.settings["name_glossaries"])
 
     def emit(self, event):
+        if event.get("type") == "preview" and event.get("fallback_rows"):
+            # 在编辑器有机会修改正文前记录原始标记，普通预览不需要拆分全文。
+            blocks = srt.split_srt_blocks(event["message"])
+            event = {**event, "fallback_rows": sorted(_fallback_keys(blocks, event["fallback_rows"]))}
         self.send({"event": event})
 
     def log(self, message, level="INFO", trace=None):
@@ -193,6 +213,11 @@ class DesktopBackend:
         self.log("设置已永久保存" if permanent else "设置已应用（本次运行有效）")
         return updated
 
+    def _queue_row(self, path: Path, size: int | None = None) -> dict:
+        return {"path": str(path), "name": path.name, "size": srt.fmt_file_size(path, size),
+                "audio": path.suffix.lower() in srt.AUDIO_EXTS,
+                "ignored": path in self.ignored, "active": path in self.batch_paths}
+
     def queue(self):
         # 只缓存当前队列。状态变化时替换整行，避免修改已发布的快照。
         rows = {}
@@ -200,22 +225,27 @@ class DesktopBackend:
             row = self._queue_rows.get(path)
             ignored, active = path in self.ignored, path in self.batch_paths
             if row is None:
-                row = {"path": str(path), "name": path.name, "size": srt.fmt_file_size(path),
-                       "audio": path.suffix.lower() in srt.AUDIO_EXTS, "ignored": ignored, "active": active}
+                row = self._queue_row(path)
             elif row["ignored"] != ignored or row["active"] != active:
                 row = {**row, "ignored": ignored, "active": active}
             rows[path] = row
         self._queue_rows = rows
         return list(rows.values())
 
-    def publish_queue(self):
+    def publish_queue(self, *, completed: Path | None = None):
         snapshot = tuple(self.jobs)
         if snapshot != self.saved_jobs:
             try:
-                srt.save_json(self.queue_path, list(map(str, snapshot)))
+                srt.save_json(self.queue_path, list(map(str, snapshot)), indent=None)
                 self.saved_jobs = snapshot
             except OSError as error:
                 self.log(f"保存待处理队列失败：{error}", "WARNING")
+        # 仅在已同步的有序连接上逐项移除。旧客户端及其他操作继续发送完整快照。
+        if self.queue_deltas and completed is not None:
+            row = self._queue_rows.pop(completed, None)
+            if row is not None:
+                self.emit({"type": "queue", "removed": row["path"]})
+                return
         self.emit({"type": "queue", "jobs": self.queue()})
 
     def add(self, paths, check_done=True, files_only=False):
@@ -227,18 +257,49 @@ class DesktopBackend:
             if not path.is_absolute() and files_only:
                 counts["invalid"] += 1
                 continue
-            candidates = sorted(path.iterdir()) if path.is_dir() and not files_only else [path]
+            try:
+                if not files_only and path.is_dir():
+                    # Windows 已在目录枚举时返回普通文件的属性和大小。父目录只需解析一次。
+                    directory = path.resolve()
+                    with os.scandir(directory) as entries:
+                        candidates = [(directory / entry.name, entry) for entry in entries
+                                      if entry.name.lower().endswith(_MEDIA_SUFFIXES)]
+                    candidates.sort(key=lambda candidate: candidate[0])
+                else:
+                    candidates = [(path, None)]
+            except (OSError, RuntimeError, ValueError) as error:
+                self.log(f"无法读取目录 {path}：{error}", "WARNING")
+                counts["invalid"] += 1
+                continue
             valid = False
-            for candidate in candidates:
-                if candidate.suffix.lower() not in MEDIA_EXTS or not candidate.is_file():
+            for candidate, entry in candidates:
+                size = None
+                try:
+                    if candidate.suffix.lower() not in MEDIA_EXTS:
+                        continue
+                    if entry is not None:
+                        info = entry.stat(follow_symlinks=False)
+                        if stat.S_ISREG(info.st_mode) and not (
+                                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                            size = info.st_size
+                    # 保留单文件、符号链接及其他重解析点的目标检查和规范路径去重。
+                    if size is None:
+                        if not candidate.is_file():
+                            continue
+                        candidate = candidate.resolve()
+                        if candidate.suffix.lower() not in MEDIA_EXTS:
+                            continue
+                except (OSError, RuntimeError, ValueError) as error:
+                    self.log(f"无法读取文件 {candidate}：{error}", "WARNING")
                     continue
                 valid = True
-                candidate = candidate.resolve()
                 if candidate in known or candidate in done:
                     counts["skipped"] += 1
                 else:
                     known.add(candidate)
                     self.jobs.append(candidate)
+                    if size is not None:
+                        self._queue_rows[candidate] = self._queue_row(candidate, size)
                     counts["added"] += 1
             if not valid:
                 counts["invalid"] += 1
@@ -344,7 +405,7 @@ class DesktopBackend:
                 result["blocks"] = blocks
             if "issues" in fields:
                 result["issues"] = srt.check_subtitle_quality(
-                    blocks, {tuple(row) for row in fallback_rows}, paired)
+                    blocks, _fallback_keys(blocks, fallback_rows), paired)
         return result
 
     def save_preview(self, path, text):
@@ -440,9 +501,16 @@ class DesktopBackend:
                 self.resume.wait()
             return self.worker.stop_requested
 
-    def start_processing(self, translate=True, retry=False, unchecked=()):
+    def start_processing(self, translate=True, retry=False, unchecked=(), correction=None):
         excluded = set(map(Path, unchecked)).intersection(self.jobs)
         jobs = [p for p in self.jobs if p not in self.ignored and p not in excluded]
+        if correction is not None:
+            language = correction["language"]
+            if (retry or language == "auto" or language not in vars(cfg.translation_lang_names)
+                    or not re.fullmatch(r"[a-z]{2,3}", language)):
+                raise ValueError("请指定有效的识别语言后从头转写")
+            selected = set(map(Path, correction["paths"]))
+            jobs = [p for p in jobs if p in selected]
         if not jobs:
             raise ValueError("请先添加待处理的视频或音频")
         opts = {
@@ -452,7 +520,11 @@ class DesktopBackend:
             "_register_proc": self.register_proc, "_unregister_proc": self.worker._unregister_proc,
         }
         self.require_idle()
-        self.log(f"{'准备断点重试' if retry else '准备处理'} {len(jobs)} 个文件")
+        if correction is not None:
+            opts.update(language=language, _correction_paths=set(jobs))
+            self.log(f"纠正语言：仅本批使用 {language}，从头转写 {len(jobs)} 个文件")
+        else:
+            self.log(f"{'准备断点重试' if retry else '准备处理'} {len(jobs)} 个文件")
         if retry:
             history = load_history(self.history_path)
             opts["_completed_paths"] = _history_paths(history["done"])
@@ -465,6 +537,12 @@ class DesktopBackend:
         seen = set()
         failures = []
         start = time.time()
+        correction_paths = opts.get("_correction_paths")
+
+        def pending(path):
+            return (path not in self.ignored and path not in self.unchecked and path not in seen
+                    and (correction_paths is None or path in correction_paths))
+
         while True:
             # 捕获本轮标记，不能让上一批迟到的回调使用下一批的计数器和路径集合。
             current_batch = object()
@@ -479,10 +557,13 @@ class DesktopBackend:
                         self.clear_pause()
                 if kind == "file_started":
                     self.results.begin(event["path"])
+                    self.emit(event)
                 elif kind == "file_waiting":
                     self.results.end()
+                    self.emit(event)
                 elif kind == "file_failed":
                     self.results.end("失败", event["reason"])
+                    self.emit(event)
                 elif kind in {"done", "error"}:
                     terminal.update(event)
                 elif kind == "file_mode":
@@ -499,7 +580,7 @@ class DesktopBackend:
                         self.jobs.remove(path)
                         self.unchecked.discard(path)
                         self.batch_paths.remove(path)
-                        self.publish_queue()
+                        self.publish_queue(completed=path)
                 elif kind == "pause_before_embed":
                     self.request_pause(event)
                 else:
@@ -514,10 +595,10 @@ class DesktopBackend:
 
             terminal = {}
             with self.lock:
-                if not any(p not in self.ignored and p not in self.unchecked and p not in seen for p in self.jobs) or self.checkpoint():
+                if not any(map(pending, self.jobs)) or self.checkpoint():
                     break
                 # 暂停等待会释放锁，恢复后再选取任务并立即标记本批。
-                jobs = [p for p in self.jobs if p not in self.ignored and p not in self.unchecked and p not in seen]
+                jobs = [p for p in self.jobs if pending(p)]
                 if not jobs:
                     break
                 overall = srt.OverallProgress(len(jobs), cfg.progress.transcribe_weight)
@@ -538,8 +619,15 @@ class DesktopBackend:
                 self.clear_pause()
                 if self.worker.stop_requested:
                     break
+                if not terminal:
+                    terminal = {"type": "error", "message": "处理线程退出，未收到批次结果"}
+                elif terminal["type"] == "done" and not terminal.get("failed") and self.batch_paths:
+                    # 批次结束不能替代单文件的成功凭据。未完成项仍留在队列中。
+                    terminal = {"type": "error",
+                                "message": f"批次结束时仍有 {len(self.batch_paths)} 个文件未完成，已保留在队列"}
                 if terminal.get("type") == "error" or terminal.get("failed"):
                     failures.append(terminal.get("message", "处理失败"))
+                    self.results.end()
                     for path in jobs:
                         row = self.results.rows[str(path)]
                         if not row["status"]:
@@ -779,6 +867,8 @@ def main():
                 if command == "shutdown":
                     break
                 with backend.lock:
+                    if command == "initial_state":
+                        backend.queue_deltas = request.get("queueDeltas") is True
                     result = commands[command](*request.get("args", []))
                 send({"id": request["id"], "result": result})
             except BrokenPipeError:

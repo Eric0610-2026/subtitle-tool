@@ -207,13 +207,13 @@ def save_subtitle(path: Path, text: str) -> None:
     atomic_write_text(path, text)
 
 
-def save_json(path: Path, data: Any) -> None:
+def save_json(path: Path, data: Any, *, indent: Optional[int] = 2) -> None:
     # 临时文件名带线程标识：并行场景下多个线程可能同时写同一文件，
     # 共用同一 tmp 名会互相截断/删除导致异常；唯一名保证各自原子替换（后写者胜）。
     tmp = path.with_suffix(path.suffix + ".tmp." + str(threading.get_ident()))
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=indent), encoding="utf-8")
         # Windows 并发场景下目标文件可能被其它线程瞬时占用（replace 期间出现
         # 共享冲突抛 PermissionError），短暂重试即可恢复，属于常态抖动而非故障
         for attempt in range(5):
@@ -833,9 +833,10 @@ def safe_stem(name: str) -> str:
     return stem
 
 
-def fmt_file_size(path: Path) -> str:
+def fmt_file_size(path: Path, size: Optional[int] = None) -> str:
     try:
-        size = path.stat().st_size
+        if size is None:
+            size = path.stat().st_size
         if size >= 1024 ** 3:
             return f"[{size / 1024 ** 3:.1f} GB]"
         if size >= 1024 ** 2:

@@ -7,7 +7,9 @@
 transcriber / translator / muxer 模块完成。
 """
 import logging
+import stat
 import subprocess
+import tempfile
 import threading
 import traceback
 from functools import cache
@@ -19,12 +21,50 @@ from .srt_utils import (
     find_existing_subtitle, find_tool,
     IGNORE_FILE, is_source_subtitle_stem, parse_srt,
 )
+from .checkpoints import CheckpointJournal
 from .muxer import valid_retry_video
 from .transcriber import Transcriber
 from .translation import TranslationStopped
 from .translator import translate_stage
 
 logger = logging.getLogger(__name__)
+
+
+def _archive_correction_files(item: Path, language: str, post: Callable) -> None:
+    """只移开本次转写、翻译会读写的文件，保留其他语种及用户外挂字幕。"""
+    stem = safe_stem(item.name)
+    files = [item.with_name(f"{stem}.{language}.srt")]
+    for name in (f"{stem}.partial.srt", f"{stem}.{language}.translate_state.json",
+                 f"{stem}.{language}.partial.srt"):
+        snapshot = item.with_name(name)
+        files.extend((snapshot, CheckpointJournal(snapshot).path))
+    existing = []
+    for path in files:
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(mode):
+            raise OSError(f"纠正语言时遇到非普通文件，已中止该项：{path}")
+        existing.append(path)
+    if not existing:
+        return
+    backup = Path(tempfile.mkdtemp(prefix="语言纠正备份-", dir=item.parent))
+    moved = []
+    try:
+        for path in existing:
+            path.rename(backup / path.name)
+            moved.append(path)
+    except OSError as error:
+        for path in reversed(moved):
+            try:
+                if not path.exists():
+                    (backup / path.name).rename(path)
+            except OSError:
+                logger.exception("恢复失败，原文件保留在 %s", backup)
+        raise OSError(f"备份失败，未开始转写，请检查 {backup}：{error}") from error
+    post({"type": "log", "level": "INFO",
+          "message": f"已备份 {len(moved)} 个旧字幕或断点文件至 {backup}"})
 
 
 def _verified_retry_output(item: Path, final_srt: Path, opts: dict,
@@ -370,7 +410,8 @@ class SubtitleWorker:
         ffmpeg = find_tool("ffmpeg.exe", work_dir) or find_tool("ffmpeg", work_dir)
         ffprobe = find_tool("ffprobe.exe", work_dir) or find_tool("ffprobe", work_dir)
         language = opts["language"]
-        skip_completed = opts.get("skip_completed", False)
+        correcting = item in opts.get("_correction_paths", ())
+        skip_completed = opts.get("skip_completed", False) and not correcting
 
         file_post({"type": "transcribe_status", "file": item.name, "idx": idx, "total": total})
         file_post({"type": "current", "message": f"[{idx}/{total}] 处理：{item.name}"})
@@ -446,7 +487,7 @@ class SubtitleWorker:
         source_srt: Optional[Path] = None
         detected_lang = language
         if is_video or is_audio:
-            existing = find_existing_subtitle(item)
+            existing = None if correcting else find_existing_subtitle(item)
             if existing:
                 file_post({"type": "file_mode", "needs_transcribe": False, "idx": idx})
                 file_post({"type": "log", "message": f"发现已有字幕：{existing.name}", "level": "INFO"})
@@ -460,6 +501,8 @@ class SubtitleWorker:
                     prepare_whisper()
                 if self.stop_requested:
                     return None
+                if correcting:
+                    _archive_correction_files(item, language, file_post)
                 source_srt, detected_lang = self.transcriber.transcribe_video(
                     item, output_dir, {
                         **opts, "_ffmpeg": ffmpeg, "_ffprobe": ffprobe,

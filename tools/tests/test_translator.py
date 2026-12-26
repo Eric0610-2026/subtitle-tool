@@ -756,7 +756,7 @@ class TestPassthroughOutputAndProgress(unittest.TestCase):
     """不翻译时的字幕输出与完成记录。"""
 
     def test_passthrough_output_and_progress(self):
-        from subtitle_app.srt_utils import IGNORE_FILE, parse_srt
+        from subtitle_app.srt_utils import IGNORE_FILE, parse_srt, parse_srt_text
         from subtitle_app.translator import translate_only
         for suffix in (".mp3", ".mp4"):
             with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as directory:
@@ -771,8 +771,11 @@ class TestPassthroughOutputAndProgress(unittest.TestCase):
                 previews = [p for p in posts if p["type"] == "preview"]
                 self.assertEqual(len(previews), 1)
                 self.assertIn("Hello world", previews[0]["message"])
+                self.assertFalse(previews[0]["paired_preview"])
+                self.assertEqual(previews[0]["file"], str(item))
                 output = Path(next(p["path"] for p in posts if p["type"] == "output_path"))
                 self.assertEqual(output.parent, root)
+                self.assertEqual(parse_srt_text(previews[0]["message"]), parse_srt(output))
                 self.assertEqual([b.text for b in parse_srt(output)],
                                  ["Hello world", "This is a test"])
                 data = json.loads((root / IGNORE_FILE).read_text(encoding="utf-8"))

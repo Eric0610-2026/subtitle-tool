@@ -33,6 +33,94 @@ class TestDesktopRegressions(unittest.TestCase):
         self.events = []
         self.backend = desktop_backend.DesktopBackend(lambda message: self.events.append(message["event"]))
 
+    def test_language_correction_restarts_only_confirmed_media_and_preserves_old_files(self):
+        backend = self.backend
+        backend.settings["language"] = "auto"
+        video, audio, unchecked, ignored, added = [
+            self.root / name for name in ("clip.mp4", "talk.wav", "other.mp4", "skip.mp4", "new.wav")]
+        for item in (video, audio, unchecked, ignored, added):
+            item.touch()
+        backend.jobs = [video, audio, unchecked, ignored]
+        backend.ignored.add(ignored)
+        old = ["clip.ja.srt", "clip.partial.srt", "clip.partial.srt.delta",
+               "clip.ja.translate_state.json", "clip.ja.translate_state.json.delta", "clip.ja.partial.srt"]
+        untouched = ["clip.srt", "clip.ko.srt", "clip.ko.translate_state.json", "clip.part2.ja.srt",
+                     "skip.partial.srt", "other.ja.srt", "new.partial.srt"]
+        for name in old + untouched:
+            (self.root / name).write_bytes(name.encode())
+
+        def transcribe(item, folder, opts):
+            self.assertEqual(opts["language"], "ja")
+            self.assertFalse(opts["translate_enabled"])
+            if item == video:
+                self.assertFalse(any((folder / name).exists() for name in old))
+                backend.add([str(added)])
+            else:
+                self.assertEqual(video.with_suffix(".ja.srt").read_bytes(), b"fresh")
+            source = item.with_suffix(".ja.srt")
+            source.write_bytes(b"fresh")
+            return source, "ja"
+
+        def finish(result, opts, post):
+            post({"type": "file_completed", "path": str(result["item"])})
+
+        with patch("subtitle_app.pipeline.find_tool", return_value="ffmpeg"), \
+                patch.object(backend.worker, "_prepare_transcribe_phase"), \
+                patch.object(backend.worker.transcriber, "transcribe_video", side_effect=transcribe) as run, \
+                patch.object(backend.worker, "_translate_stage", side_effect=finish):
+            backend.start_processing(translate=False, unchecked=[str(unchecked)], correction={
+                "paths": list(map(str, backend.jobs)), "language": "ja"})
+            backend.task.join(5)
+        self.assertFalse(backend.task.is_alive())
+        self.assertEqual([call.args[0] for call in run.call_args_list], [video, audio])
+        self.assertEqual(backend.jobs, [unchecked, ignored, added])
+        self.assertEqual(backend.settings["language"], "auto")
+        self.assertEqual(video.with_suffix(".ja.srt").read_bytes(), b"fresh")
+        backup, = self.root.glob("语言纠正备份-*")
+        for name in old:
+            self.assertEqual((backup / name).read_bytes(), name.encode())
+        for name in untouched:
+            self.assertEqual((self.root / name).read_bytes(), name.encode())
+
+    def test_language_correction_requires_idle_explicit_language_and_successful_backup(self):
+        backend = self.backend
+        audio = self.root / "audio.wav"
+        audio.touch()
+        backend.jobs = [audio]
+        source = audio.with_suffix(".ja.srt")
+        source.write_bytes(b"edited")
+        request = {"paths": [str(audio)], "language": "auto"}
+        with self.assertRaises(ValueError):
+            backend.start_processing(correction=request)
+        request["language"] = "ja"
+        with self.assertRaises(ValueError):
+            backend.start_processing(retry=True, correction=request)
+        backend.task_kind = "pipeline"
+        with self.assertRaises(RuntimeError):
+            backend.start_processing(correction=request)
+        backend.task_kind = None
+        partial = audio.with_suffix(".partial.srt")
+        partial.write_bytes(b"progress")
+        rename = Path.rename
+
+        def locked(path, target):
+            if path == partial:
+                raise PermissionError("locked")
+            return rename(path, target)
+
+        with patch.object(Path, "rename", locked), patch("subtitle_app.pipeline.find_tool"), \
+                patch.object(backend.worker, "_prepare_transcribe_phase"), \
+                patch.object(backend.worker.transcriber, "transcribe_video") as run, \
+                self.assertLogs(level="ERROR"):
+            backend.start_processing(correction=request)
+            backend.task.join(5)
+        self.assertFalse(backend.task.is_alive())
+        run.assert_not_called()
+        self.assertEqual(backend.jobs, [audio])
+        self.assertEqual(source.read_bytes(), b"edited")
+        self.assertEqual(partial.read_bytes(), b"progress")
+        self.assertIn("备份失败", load_json(backend.results_path)["rows"][0]["reason"])
+
     def test_paused_queue_removal_prevents_dispatch(self):
         backend = self.backend
         audio = self.root / "pending.wav"
@@ -74,6 +162,20 @@ class TestDesktopRegressions(unittest.TestCase):
                 split.assert_not_called()
             check.assert_not_called()
 
+    def test_untranslated_preview_tracks_content_across_edits_and_timestamp_changes(self):
+        text = "8\n00:00:01,000 --> 00:00:03,000\nHello\n你好\n\n13\n00:00:04,000 --> 00:00:06,000\nWorld"
+        event = {"type": "preview", "message": text, "fallback_rows": [1], "paired_preview": True}
+        self.backend.emit(event)
+        self.assertEqual(event["fallback_rows"], [1])
+        keys = self.events[-1]["fallback_rows"]
+        self.assertEqual(keys, [("13", "World")])
+        expected = ["此字幕段含未译句（保留原文）"]
+        self.assertEqual(self.backend.analyze(text, [1, -1, 200], True)["issues"][0][3], expected)
+        edited = "7\n00:00:00,000 --> 00:00:01,000\nHi\n\n" + text
+        issues = self.backend.analyze(edited, keys, True, offset=0.5)["issues"]
+        self.assertEqual(issues, [(2, "13", "00:00:04,500 --> 00:00:06,500", expected)])
+        self.assertFalse(self.backend.analyze(edited + "\n世界", keys, True)["issues"])
+
     def test_media_preview_prefers_exact_srt_without_scanning_and_orders_alternatives(self):
         media = self.root / "episode.mp4"
         media.touch()
@@ -86,6 +188,47 @@ class TestDesktopRegressions(unittest.TestCase):
         media.with_suffix("").mkdir()
         (self.root / "episode" / "episode.ja.srt").write_text("nested", encoding="utf-8")
         self.assertEqual(self.backend.preview(str(media), True)["text"], "nested")
+
+    def test_folder_scan_skips_non_media_and_keeps_valid_inputs_on_access_error(self):
+        folder = self.root / "mixed"
+        folder.mkdir()
+        blocked = self.root / "blocked"
+        blocked.mkdir()
+        (folder / "nested.mov").mkdir()
+        (folder / "nested.mov" / "inner.wav").touch()
+        for name in ("b.MP4", "a.WAV", "text.srt", "frame.jpg", "c.mp4.bak"):
+            (folder / name).touch()
+        extra = self.root / "extra.wav"
+        extra.touch()
+        scandir = os.scandir
+
+        def scan(path):
+            if path == blocked:
+                raise PermissionError("access denied")
+            return scandir(path)
+
+        with patch.object(os, "scandir", side_effect=scan):
+            result = self.backend.add(list(map(str, (folder, blocked, extra, folder))))
+        self.assertEqual(result, {"added": 3, "invalid": 1, "skipped": 2})
+        expected = [folder / "a.WAV", folder / "b.MP4", extra]
+        self.assertEqual(self.backend.jobs, expected)
+        self.assertEqual(load_json(self.backend.queue_path), list(map(str, expected)))
+        self.assertEqual([Path(job["path"]) for job in self.events[-1]["jobs"]], expected)
+        self.assertTrue(any(e.get("level") == "WARNING" for e in self.events))
+
+    def test_directory_scan_reuses_file_metadata_and_refreshes_on_readd(self):
+        media = self.root / "file.mp4"
+        media.write_bytes(b"x" * 2048)
+        with patch.object(desktop_backend.srt, "fmt_file_size", wraps=desktop_backend.srt.fmt_file_size) as size:
+            self.backend.add([str(self.root)], check_done=False)
+            size.assert_called_once_with(media, 2048)
+        first = self.events[-1]["jobs"]
+        self.backend.change_queue("remove", [str(media)])
+        media.write_bytes(b"")
+        result = self.backend.add([str(self.root), str(media)], check_done=False)
+        self.assertEqual(result, {"added": 1, "invalid": 0, "skipped": 1})
+        self.assertEqual(self.events[-1]["jobs"][0]["size"], "[0 B]")
+        self.assertEqual(first[0]["size"], "[2 KB]")
 
     def test_partial_preview_and_mux_replay_delta_before_manual_save(self):
         from subtitle_app.checkpoints import CheckpointJournal
@@ -396,6 +539,83 @@ class TestDesktopRegressions(unittest.TestCase):
         posts[-1]({"type": "file_started", "path": str(two)})
         posts[-1]({"type": "log", "message": "stale"})
         self.assertEqual(self.events[-1]["type"], "done")
+
+    def test_completed_deltas_preserve_new_jobs_and_restore_full_queue(self):
+        backend = self.backend
+        backend.queue_deltas = True
+        first, skipped, failed, waiting = [self.root / f"{i}.wav" for i in range(4)]
+        for path in (first, skipped, failed, waiting):
+            path.touch()
+        backend.add(list(map(str, (first, skipped, failed))))
+
+        def run_batch(jobs, opts):
+            post = opts["post"]
+            post({"type": "file_completed", "path": str(first)})
+            self.assertEqual(load_json(backend.queue_path), list(map(str, (skipped, failed))))
+            backend.add([str(first), str(waiting)], check_done=False)
+            backend.change_queue("unchecked", [str(waiting)])
+            post({"type": "file_completed", "path": str(first)})
+            post({"type": "file_completed", "path": str(skipped), "skipped": True,
+                  "output": str(skipped.with_suffix(".srt"))})
+            post({"type": "done", "failed": True})
+
+        with patch.object(backend.worker, "start", side_effect=run_batch), \
+                patch.object(backend.worker, "thread", Mock()):
+            backend.start_processing()
+            backend.task.join(timeout=5)
+        self.assertFalse(backend.task.is_alive())
+        updates = [event for event in self.events if event["type"] == "queue"]
+        self.assertEqual([event for event in updates if "removed" in event], [
+            {"type": "queue", "removed": str(first)},
+            {"type": "queue", "removed": str(skipped)},
+        ])
+        expected = [failed, first, waiting]
+        self.assertEqual(backend.jobs, expected)
+        self.assertEqual([Path(row["path"]) for row in updates[-1]["jobs"]], expected)
+        self.assertTrue(all(not row["active"] for row in updates[-1]["jobs"]))
+        self.assertEqual(desktop_backend.DesktopBackend(Mock()).jobs, expected)
+
+    def test_missing_worker_result_is_not_a_success(self):
+        backend = self.backend
+        path = self.root / "unfinished.wav"
+        path.touch()
+        backend.add([str(path)])
+        with patch.object(backend.worker, "start"), patch.object(backend.worker, "thread", Mock()):
+            backend.start_processing()
+            backend.task.join(timeout=5)
+        self.assertFalse(backend.task.is_alive())
+        done = next(event for event in self.events if event["type"] == "done")
+        self.assertTrue(done["failed"])
+        self.assertEqual(backend.jobs, [path])
+        self.assertIn("未收到批次结果", load_json(backend.results_path)["rows"][0]["reason"])
+
+    def test_batch_done_without_file_completion_keeps_unfinished_jobs_and_reports_failure(self):
+        first, second = self.root / "one.wav", self.root / "two.wav"
+        first.touch()
+        second.touch()
+        self.backend.add([str(first), str(second)])
+
+        def run_batch(jobs, opts):
+            post = opts["post"]
+            post({"type": "file_started", "path": str(first)})
+            post({"type": "file_waiting", "path": str(first)})
+            post({"type": "file_started", "path": str(first)})
+            post({"type": "file_completed", "path": str(first)})
+            post({"type": "file_started", "path": str(second)})
+            post({"type": "done"})
+
+        with patch.object(self.backend.worker, "start", side_effect=run_batch), \
+                patch.object(self.backend.worker, "thread", Mock()), self.assertLogs(level="ERROR"):
+            self.backend.start_processing()
+            self.backend.task.join(5)
+        self.assertFalse(self.backend.task.is_alive())
+        self.assertEqual(self.backend.jobs, [second])
+        self.assertTrue(next(e for e in self.events if e["type"] == "done")["failed"])
+        self.assertEqual([e["path"] for e in self.events if e["type"] == "file_started"],
+                         [str(first), str(first), str(second)])
+        rows = load_json(self.backend.results_path)["rows"]
+        self.assertEqual([row["status"] for row in rows], ["成功", "失败"])
+        self.assertIn("1 个文件未完成", rows[1]["reason"])
 
     def test_queue_sizes_refresh_on_dispatch_and_readd_only(self):
         backend = self.backend
