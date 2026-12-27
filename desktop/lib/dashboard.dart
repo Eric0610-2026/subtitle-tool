@@ -145,7 +145,7 @@ class _DashboardState extends State<Dashboard> {
               DesktopHeader(
                 icon: lucide.audio_lines,
                 title: title,
-                indicator: const _GpuMonitor(),
+                indicator: _GpuMonitor(state),
                 actions: [
                   FilterChip(
                     label: const Text('AI 翻译'),
@@ -1105,134 +1105,81 @@ class _SubtitleRow extends StatelessWidget {
   }
 }
 
-class _GpuMonitor extends StatefulWidget {
-  const _GpuMonitor();
+class _GpuMonitor extends StatelessWidget {
+  const _GpuMonitor(this.state);
+  final DesktopState state;
 
   @override
-  State<_GpuMonitor> createState() => _GpuMonitorState();
-}
-
-class _GpuMonitorState extends State<_GpuMonitor> with WidgetsBindingObserver {
-  Timer? _timer;
-  Process? _process;
-  bool _hidden = false;
-  bool _sampling = false;
-  String _label = 'GPU 检测中';
-  String _detail = '正在读取 NVIDIA GPU 状态';
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    _hidden = WidgetsBinding.instance.lifecycleState == AppLifecycleState.hidden;
-    unawaited(_sample());
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    final hidden = state == AppLifecycleState.hidden || state == AppLifecycleState.paused;
-    if (_hidden == hidden) return;
-    _hidden = hidden;
-    _timer?.cancel();
-    if (!hidden) unawaited(_sample());
-  }
-
-  Future<void> _sample() async {
-    if (_hidden || _sampling) return;
-    _sampling = true;
-    var available = false;
-    var label = 'GPU 暂不可用';
-    var detail = '未检测到可用的 NVIDIA GPU 或 nvidia-smi';
-    try {
-      final tool = p.join(
-        Platform.environment['SystemRoot'] ?? r'C:\Windows',
-        'System32',
-        'nvidia-smi.exe',
-      );
-      final proc = await Process.start(tool, [
-        '--query-gpu=name,utilization.gpu,memory.used,memory.total',
-        '--format=csv,noheader,nounits',
-      ]);
-      _process = proc;
-      if (!mounted) {
-        proc.kill();
-        return;
+  Widget build(BuildContext context) => ValueListenableBuilder<Json>(
+    valueListenable: state.hardware,
+    builder: (context, reading, _) {
+      final devices = array(reading['devices']).map(object).toList();
+      final cpu = reading['cpu'] as num?;
+      final watts = reading['watts'] as num?;
+      final source = reading['source'];
+      String power(num value) => '${value.toStringAsFixed(1)} W';
+      String usage(Json device) {
+        final load = int.tryParse('${device['load']}');
+        final used = int.tryParse('${device['used']}');
+        final total = int.tryParse('${device['total']}');
+        return [
+          load == null ? 'GPU —' : 'GPU $load%',
+          if (used != null && total != null) '显存 $used / $total MiB',
+        ].join('   ·   ');
       }
-      final output = proc.stdout.transform(const Utf8Decoder(allowMalformed: true)).join();
-      unawaited(proc.stderr.drain<void>());
-      final code = await proc.exitCode.timeout(
-        const Duration(seconds: 4),
-        onTimeout: () {
-          proc.kill();
-          return -1;
-        },
-      );
-      final lines = const LineSplitter().convert(await output);
-      final devices = <String>[];
-      if (code == 0) {
-        for (final line in lines) {
-          final fields = line.split(',').map((s) => s.trim()).toList();
-          if (fields.length != 4) continue;
-          final load = int.tryParse(fields[1]);
-          final used = int.tryParse(fields[2]);
-          final total = int.tryParse(fields[3]);
-          if (load == null || used == null || total == null) continue;
-          final value = 'GPU $load%   ·   显存 $used / $total MiB';
-          if (devices.isEmpty) label = value;
-          devices.add('${fields.first}  ·  $value');
-        }
-      }
-      if (devices.isNotEmpty) {
-        available = true;
-        detail = devices.join('\n');
-      }
-    } on Exception {
-      // 监控不可用不影响字幕任务。
-    } finally {
-      _process = null;
-      _sampling = false;
-    }
-    if (!mounted || _hidden) return;
-    if (_label != label || _detail != detail) {
-      setState(() {
-        _label = label;
-        _detail = detail;
-      });
-    }
-    _timer = Timer(Duration(seconds: available ? 3 : 30), _sample);
-  }
 
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    _timer?.cancel();
-    _process?.kill();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => Align(
-    alignment: Alignment.centerRight,
-    child: Tooltip(
-      message: _detail,
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          MotionIcon(lucide.cpu, color: Theme.of(context).colorScheme.primary, size: 17),
-          const SizedBox(width: 7),
-          Flexible(
-            child: Text(
-              _label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
-                fontFeatures: const [FontFeature.tabularFigures()],
-              ),
+      final gpu = devices.isNotEmpty ? usage(devices.first) : 'GPU 暂不可用';
+      final label = watts == null ? '功耗暂不可用' : power(watts);
+      final detail = [
+        for (final device in devices)
+          [
+            device['name'],
+            usage(device),
+            if (device['watts'] case final num value) power(value),
+          ].join('  ·  '),
+        if (cpu != null) 'CPU 封装  ${power(cpu)}',
+        if (watts != null) '$source  $label  ·  含其他程序用电',
+        if (source == '系统电表') '监测范围取决于设备的电表。',
+        if (watts != null && source != '系统电表' && source != '电池放电')
+          '仅统计可读取的部件，不含屏幕等其他用电。',
+        if (watts == null) '未读取到有效功率，任务可继续运行。',
+      ].join('\n');
+      final theme = Theme.of(context);
+      return Align(
+        alignment: Alignment.centerRight,
+        child: Tooltip(
+          message: reading.isEmpty ? '正在读取硬件状态' : detail,
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                MotionIcon(lucide.cpu, color: theme.colorScheme.primary, size: 17),
+                const SizedBox(width: 7),
+                Text(
+                  reading.isEmpty ? 'GPU 检测中' : gpu,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+                if (reading.isNotEmpty) ...[
+                  const SizedBox(width: 16),
+                  Icon(Icons.bolt_rounded, size: 17, color: theme.colorScheme.primary),
+                  const SizedBox(width: 3),
+                  Text(
+                    label,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurface,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
+              ],
             ),
           ),
-        ],
-      ),
-    ),
+        ),
+      );
+    },
   );
 }

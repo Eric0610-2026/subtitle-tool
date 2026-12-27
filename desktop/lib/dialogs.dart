@@ -1581,6 +1581,9 @@ class ResultsDialog extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final rows = array(summary['rows']).map(object).toList();
+    final energy = object(summary['energy']);
+    final sources = object(energy['by_source']);
+    final components = sources.keys.any(const {'CPU', 'GPU', 'CPU + GPU'}.contains);
     final theme = Theme.of(context);
     final kind = const {'pipeline': '主队列', 'embed': '嵌入字幕', 'extract': '提取字幕'}[summary['kind']];
     final counts = [
@@ -1598,6 +1601,22 @@ class ResultsDialog extends StatelessWidget {
           Text('$kind  ·  ${summary['started']}  ·  共 ${rows.length} 个文件'),
           const SizedBox(height: 8),
           Text(counts.join('     '), style: theme.textTheme.titleMedium),
+          if (energy.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Text(_energyLabel(energy), style: theme.textTheme.titleMedium),
+            if (sources.length > 1)
+              Text(
+                sources.entries
+                    .map((e) => '${e.key} ${_energyAmount(e.value as num)}')
+                    .join('  ·  '),
+              ),
+            if (energy['wh'] != null)
+              Text(
+                '含同期其他程序用电，已扣除暂停和等待嵌入确认的时间。'
+                '${components ? '部件读数不含屏幕等其他用电。' : ''}',
+                style: theme.textTheme.bodySmall,
+              ),
+          ],
           const SizedBox(height: 12),
           Flexible(
             child: ListView.separated(

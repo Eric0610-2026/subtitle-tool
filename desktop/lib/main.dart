@@ -28,6 +28,21 @@ const title = '本地字幕生成工具';
 
 typedef _Appearance = ({ThemeMode mode, Color? accent});
 
+String _energyAmount(num wh) =>
+    wh < .01 ? '${(wh * 1000).toStringAsFixed(2)} mWh' : '${wh.toStringAsFixed(2)} Wh';
+
+String _energyLabel(Json energy) {
+  if (energy.isEmpty) return '';
+  final wh = energy['wh'] as num?;
+  if (wh == null) return '本次耗电无法估算';
+  final sources = object(energy['by_source']);
+  final scope = sources.length == 1 ? sources.keys.first : '分段计量';
+  final prefix = energy['partial'] == true ? '已采样时段' : '本次';
+  final degrees = (wh / 1000).toStringAsFixed(5);
+  final unit = wh >= .01 ? '（$degrees 度）' : '';
+  return '$prefix耗电约 ${_energyAmount(wh)}$unit · $scope';
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await windowManager.ensureInitialized();
@@ -91,6 +106,8 @@ class DesktopState extends ChangeNotifier
   final previewUpdates = _PanelUpdates();
   final logUpdates = _PanelUpdates();
   final modelUpdates = _PanelUpdates();
+  final hardware = ValueNotifier<Json>({});
+  String _runEnergy = '';
   final logs = ListQueue<Json>();
   final queueScroll = ScrollController();
   Json initial = {};
@@ -214,6 +231,7 @@ class DesktopState extends ChangeNotifier
         await windowManager.center();
       }
       ready = true;
+      _syncMonitor(WidgetsBinding.instance.lifecycleState);
       status = '就绪';
       // Optional tray and notification setup must not keep the dashboard disabled.
       themeUpdates.refresh();
@@ -398,6 +416,9 @@ class DesktopState extends ChangeNotifier
 
   void _handle(Json event) {
     switch (event['type']) {
+      case 'hardware':
+        hardware.value = event;
+        return;
       case 'queue':
         if (event['removed'] case final String path) {
           queue.removeCompleted(path);
@@ -412,11 +433,13 @@ class DesktopState extends ChangeNotifier
         return;
       case 'results':
         results = object(event['summary']);
+        _runEnergy = _energyLabel(object(results['energy']));
         logUpdates.refresh();
         return;
       case 'hold':
         hold = event['state'] as String;
       case 'busy':
+        _runEnergy = '';
         hold = 'running';
         busy = event['kind'] as String?;
         if (busy != null) {
@@ -546,6 +569,7 @@ class DesktopState extends ChangeNotifier
         if (status == '完成') overall = 100;
         showStageMotion = false;
         overallDetail = event['message'].toString();
+        if (_runEnergy.isNotEmpty) overallDetail += ' · $_runEnergy';
         final duration = event['elapsed'];
         log(
           duration == null
@@ -560,10 +584,12 @@ class DesktopState extends ChangeNotifier
         status = '有失败';
         showStageMotion = false;
         overallDetail = event['message'].toString();
+        if (_runEnergy.isNotEmpty) overallDetail += ' · $_runEnergy';
         log(overallDetail, 'ERROR', event['trace'] as String? ?? '');
         if (busy == 'model') modelDetail = overallDetail;
         toast(overallDetail);
       case 'backend_closed':
+        hardware.value = {'devices': []};
         _awaitingResult = false;
         completion = null;
         hold = 'running';
@@ -614,6 +640,17 @@ class DesktopState extends ChangeNotifier
     ThemeMode.light => Brightness.light,
     ThemeMode.dark => Brightness.dark,
   });
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) => _syncMonitor(state);
+
+  bool _monitorVisible = true;
+  void _syncMonitor(AppLifecycleState? state) {
+    final visible = state != AppLifecycleState.hidden && state != AppLifecycleState.paused;
+    if (!ready || closing || visible == _monitorVisible) return;
+    _monitorVisible = visible;
+    unawaited(call('set_monitor_visible', [visible]).catchError((_) => null));
+  }
 
   @override
   void didChangePlatformBrightness() {

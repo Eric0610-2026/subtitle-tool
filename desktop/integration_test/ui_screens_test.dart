@@ -90,6 +90,26 @@ void main() {
       ..stageDetail = '03:15 / 12:40 · whisper-large-v3-turbo'
       ..counter = '已转写 1 · 已翻译 0 · 缓存 0'
       ..directory.text = r'D:\Videos\待处理';
+    state.hardware.value = {
+      'devices': [
+        {'name': 'NVIDIA GPU', 'load': '72', 'used': '4210', 'total': '6144', 'watts': 72.5},
+      ],
+      'cpu': 24.0,
+      'source': 'CPU + GPU',
+      'watts': 96.5,
+    };
+    state.results = {
+      'kind': 'pipeline',
+      'started': '2026-12-27 10:00:00',
+      'energy': {
+        'wh': 24.6,
+        'by_source': {'CPU + GPU': 24.6},
+        'partial': false,
+      },
+      'rows': [
+        {'path': r'D:\Videos\示例视频.mp4', 'status': '成功', 'elapsed': '00:15:20'},
+      ],
+    };
     state.queue.replace([
       {
         'path': r'D:\Videos\待处理\晨间访谈.mp4',
@@ -140,10 +160,6 @@ void main() {
     await mount();
     await tester.pump(const Duration(milliseconds: 1200));
 
-    // Let pending real-time work (GPU probe) settle before taking the picture.
-    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 200)));
-    await tester.pump();
-
     Future<void> capture(String name) async {
       if (output == null) return;
       final render = tester.renderObject<RenderRepaintBoundary>(find.byKey(boundary));
@@ -157,7 +173,16 @@ void main() {
 
     expect(find.text('待处理文件'), findsOneWidget);
     expect(find.text('字幕预览'), findsOneWidget);
+    expect(find.byIcon(Icons.bolt_rounded), findsOneWidget);
+    expect(find.text('96.5 W'), findsOneWidget);
+    expect(find.textContaining('CPU + GPU'), findsNothing);
     await capture('main-dark');
+    await tester.tap(find.text('处理结果'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('24.60 Wh（0.02460 度）'), findsOneWidget);
+    await capture('energy-results');
+    Navigator.of(tester.element(find.text('最近一轮处理结果'))).pop();
+    await tester.pumpAndSettle();
 
     await tester.tap(find.text('纠正语言'));
     await tester.pumpAndSettle();
