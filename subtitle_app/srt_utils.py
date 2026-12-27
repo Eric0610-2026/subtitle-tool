@@ -4,9 +4,11 @@
 SRT 解析/写入、句子处理、繁简转换、字幕文件查找等工具函数
 """
 
+import ctypes
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import tempfile
@@ -14,8 +16,9 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cache
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from .config import cfg
 
@@ -179,26 +182,65 @@ def estimate_eta(start_ts: float, fraction: float) -> Tuple[str, str]:
 
 # ── JSON 读写 ──
 
+def valid_saved_path(value: Any) -> bool:
+    """缓存中的路径必须能传给文件系统及 UTF-8 桌面协议。"""
+    return isinstance(value, str) and bool(value.strip()) and not re.search(r"[\x00\ud800-\udfff]", value)
+
+
 def load_json(path: Path, default: Any = None) -> Any:
     if default is None:
         default = {}
     if not path.exists():
         return default
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except (ValueError, RecursionError, OSError) as e:
         logger.warning("JSON 读取失败 %s: %s", path, e)
         return default
 
 
-def atomic_write_text(path: Path, text: str) -> None:
+FileStamp = tuple[int, int, int, int]
+
+
+def file_stamp(path: Path) -> FileStamp:
+    """记录文件身份、长度和修改时间，避免长任务结束时清理已被换掉的文件。"""
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def require_unchanged(files: Mapping[Path, Optional[FileStamp]]) -> None:
+    """None 代表开始时不存在的配套文件，处理期间出现也视作外部更改。"""
+    for path, original in files.items():
+        try:
+            if file_stamp(path) == original:
+                continue
+        except OSError as error:
+            if original is None and isinstance(error, FileNotFoundError):
+                continue
+            raise OSError(f"处理期间文件已移走或无法访问，停止清理：{path.name}") from error
+        raise RuntimeError(f"处理期间文件已更改，停止清理：{path.name}")
+
+
+def publish_new_file(candidate: Path, target: Path) -> None:
+    """在同一文件系统内发布新文件，目标已存在就失败，绝不覆盖。"""
+    if os.name == "nt":
+        candidate.rename(target)
+    else:
+        os.link(candidate, target)
+        candidate.unlink()
+
+
+def atomic_write_text(path: Path, text: str, *, replace: bool = True) -> None:
     """只在同目录临时文件写入并关闭成功后替换目标，失败时保留原文件。"""
     tmp = tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", mode="w",
                                       encoding="utf-8", delete=False)
     try:
         with tmp:
             tmp.write(text)
-        Path(tmp.name).replace(path)
+        if replace:
+            Path(tmp.name).replace(path)
+        else:
+            publish_new_file(Path(tmp.name), path)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
 
@@ -364,6 +406,10 @@ def check_subtitle_quality(
 
 
 def _read_text_auto(path: Path) -> str:
+    return read_subtitle_text(path)[0]
+
+
+def read_subtitle_text(path: Path) -> tuple[str, str]:
     """读取一次文件，识别 Unicode BOM/UTF-16 后回退 UTF-8、GBK、Latin-1。
 
     Windows 常见的中文 SRT 是 GBK/ANSI 编码，只按 UTF-8 读会抛
@@ -392,7 +438,7 @@ def _read_text_auto(path: Path) -> str:
                 raise ValueError(f"字幕 Unicode 编码损坏: {path}")
             continue
     # 与 Path.read_text 的通用换行行为一致，预览也会直接使用此函数。
-    return text.replace("\r\n", "\n").replace("\r", "\n")
+    return text.replace("\r\n", "\n").replace("\r", "\n"), enc
 
 
 def parse_srt(path: Path) -> List[SubtitleBlock]:
@@ -452,6 +498,52 @@ def collapse_repeated_letters(text: str) -> str:
 # ── 字幕换行（防止播放器中长行被挤压强制折行）──
 
 _CJK_PUNCTUATION = "。，、；：！？…"
+
+
+@cache
+def _system_word_breaker():
+    """只加载系统提供的 ICU。旧版 Windows 或其他平台没有时沿用原切法。"""
+    if os.name != "nt":
+        return None
+    try:
+        icu = ctypes.CDLL("icu.dll", winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
+        icu.ubrk_open.argtypes = [ctypes.c_int32, ctypes.c_char_p, ctypes.c_wchar_p, ctypes.c_int32,
+                                 ctypes.POINTER(ctypes.c_int32)]
+        icu.ubrk_open.restype = ctypes.c_void_p
+        icu.ubrk_next.argtypes = [ctypes.c_void_p]
+        icu.ubrk_next.restype = ctypes.c_int32
+        icu.ubrk_close.argtypes = [ctypes.c_void_p]
+        icu.ubrk_close.restype = None
+        return icu
+    except (AttributeError, OSError):
+        return None
+
+
+def _cjk_word_breaks(text: str) -> set[int]:
+    """每行单独创建分词器，不跨线程共享指针或保留字幕。ICU 位置以 UTF-16 为单位。"""
+    if not _CJK_RE.search(text) or not (icu := _system_word_breaker()):
+        return set()
+    buffer = ctypes.create_unicode_buffer(text)
+    status = ctypes.c_int32()
+    iterator = icu.ubrk_open(1, b"zh", buffer, len(buffer) - 1, ctypes.byref(status))  # UBRK_WORD
+    if not iterator:
+        return set()
+    try:
+        if status.value > 0:
+            return set()
+        positions = set(iter(lambda: icu.ubrk_next(iterator), -1))
+    finally:
+        icu.ubrk_close(iterator)
+    if len(buffer) - 1 == len(text):
+        return positions
+    # emoji 和扩展汉字可能占两个 UTF-16 单元，切点须换回 Python 字符下标。
+    offsets = set()
+    units = 0
+    for index, ch in enumerate(text, 1):
+        units += 2 if ord(ch) > 0xffff else 1
+        if units in positions:
+            offsets.add(index)
+    return offsets
 
 
 def wrap_subtitle_text(text: str,
@@ -538,14 +630,18 @@ def _wrap_latin_line(line: str, max_chars: int) -> List[str]:
     return result
 
 
+# 按净化后的字幕编号保存同一段内的原句和译句，仅用于本轮双语切分。
+SentencePairs = Dict[int, List[Tuple[str, str]]]
+
+
 def split_bilingual_subtitles(
     blocks: List[SubtitleBlock], translations: List[str],
     max_chars: int = SUBTITLE_LINE_MAX_CHARS, *, source_indexes: Optional[List[int]] = None,
-    collapse_repeats: bool = False,
+    collapse_repeats: bool = False, sentence_pairs: Optional[SentencePairs] = None,
 ) -> Tuple[List[SubtitleBlock], List[str]]:
     """双语长句拆为连续短段，原文/译文各一行；时间按文本比例分配。
 
-    标点和词边界优先，双语切点按相对位置估计，不代表逐词对齐。
+    优先保留完整的句对。单句内部按标点和词边界近似切分，不代表逐词对齐。
     两种语言长度极不均衡时，较短一侧的片段会跨段保留，避免空行。
     """
     output_blocks: List[SubtitleBlock] = []
@@ -561,9 +657,11 @@ def split_bilingual_subtitles(
         # 每段至少保留一个字符，且剩余文本能在余下段数内放下。
         remaining = line
         result = []
+        boundaries = None
         for left in range(min(count, len(line)), 1, -1):
             if len(remaining) < left:
-                break
+                # 切掉分隔空格后可用字符可能减少，按剩余字符数继续切，不能把长尾整段塞进末行。
+                continue
             low = max(1, len(remaining) - (left - 1) * max_chars)
             high = min(max_chars, len(remaining) - left + 1)
             target = len(remaining) / left
@@ -573,6 +671,15 @@ def split_bilingual_subtitles(
                       and (remaining[i - 1] in _CJK_PUNCTUATION + ".!?;,:"
                            or remaining[i - 1].isspace()
                            or remaining[i].isspace())]
+            if not nearby:
+                if boundaries is None:
+                    boundaries = _cjk_word_breaks(line)
+                if boundaries:
+                    offset = len(line) - len(remaining)
+                    nearby = [i for i in candidates if offset + i in boundaries
+                              and remaining[i] not in _CJK_PUNCTUATION + "」』）】”’"
+                              and remaining[i - 1] not in "「『（【“‘"
+                              and abs(i - target) <= max(1, target / 2)]
             cut = min(nearby or candidates, key=lambda i: abs(i - target))
             head, remaining = remaining[:cut].strip(), remaining[cut:].strip()
             if head:
@@ -584,6 +691,35 @@ def split_bilingual_subtitles(
         # 极短的一侧延续显示，长的一侧仍保持单行且不丢字。
         return [result[min(len(result) - 1, i * len(result) // count)]
                 for i in range(count)]
+
+    def aligned_parts(source: str, target: str, pairs: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
+        # 只使用能逐句还原两侧全文的对应关系，不靠译文里的标点猜测边界。
+        groups = []
+        src_pos = dst_pos = 0
+        src_start = dst_start = 0
+        for src, dst in pairs:
+            src, dst = single_line(src), single_line(dst)
+            if (not src or not dst or not source.startswith(src, src_pos)
+                    or not target.startswith(dst, dst_pos)):
+                return []
+            src_end, dst_end = src_pos + len(src), dst_pos + len(dst)
+            # 能同时放下的相邻短句合并显示，避免连续闪过几个极短字幕。
+            if src_pos > src_start and max(src_end - src_start, dst_end - dst_start) > max_chars:
+                groups.append((source[src_start:src_pos].rstrip(), target[dst_start:dst_pos].rstrip()))
+                src_start, dst_start = src_pos, dst_pos
+            src_pos, dst_pos = src_end, dst_end
+            while src_pos < len(source) and source[src_pos].isspace():
+                src_pos += 1
+            while dst_pos < len(target) and target[dst_pos].isspace():
+                dst_pos += 1
+        if src_pos != len(source) or dst_pos != len(target):
+            return []
+        groups.append((source[src_start:], target[dst_start:]))
+        result = []
+        for src, dst in groups:
+            n = (max(len(src), len(dst)) + max_chars - 1) // max_chars
+            result.extend(zip(parts(src, n), parts(dst, n)))
+        return result
 
     for source_index, (block, translated) in enumerate(zip(blocks, translations)):
         source = single_line(block.text)
@@ -602,12 +738,17 @@ def split_bilingual_subtitles(
         start_ms, end_ms = round(block.start * 1000), round(block.end * 1000)
         if end_ms - start_ms < count:
             raise ValueError("字幕时间过短，无法拆成有效的双语短段")
-        source_parts, target_parts = parts(source, count), parts(target, count)
-        weights = [max(len(src), len(dst)) for src, dst in zip(source_parts, target_parts)]
+        segments = []
+        if sentence_pairs and block.index in sentence_pairs:
+            segments = aligned_parts(source, target, sentence_pairs[block.index])
+        if not segments or len(segments) > end_ms - start_ms:
+            segments = list(zip(parts(source, count), parts(target, count)))
+        count = len(segments)
+        weights = [max(len(src), len(dst)) for src, dst in segments]
         total_weight = sum(weights)
         consumed = 0
         current_ms = start_ms
-        for i, (src, dst, weight) in enumerate(zip(source_parts, target_parts, weights)):
+        for i, ((src, dst), weight) in enumerate(zip(segments, weights)):
             consumed += weight
             next_ms = end_ms if i == count - 1 else min(
                 end_ms - (count - i - 1),
@@ -774,16 +915,43 @@ def is_source_subtitle_stem(candidate: str, media: str) -> bool:
     if not candidate.startswith(media + "."):
         return False
     suffix = candidate[len(media) + 1:]
-    return not any(marker in suffix for marker in ("backup", "bak", "translated", "partial"))
+    # 不把前缀相同的另一集（如 film.part2.en / film.01）当成当前视频的字幕。
+    if any(marker in suffix for marker in ("backup", "bak", "translated", "partial", "edited")):
+        return False
+    return all(re.fullmatch(r"[a-z]{2,3}(?:[-_][a-z0-9]{2,4})*|source|original|forced|default|"
+                            r"english|chinese|japanese|简体|繁体|简中|繁中|中文|英文|日文|双语", part)
+               for part in suffix.split("."))
 
 
-def find_existing_subtitle(video: Path) -> Optional[Path]:
+def find_existing_subtitle(video: Path, *, directory: Optional[Path] = None,
+                           resume_stems: Optional[set[str]] = None) -> Optional[Path]:
+    """精确匹配优先，续翻优先使用断点对应的带后缀原稿。排除归属更长媒体名的字幕。"""
+    directory = directory or video.parent
     stem = safe_stem(video.name)
-    for f in video.parent.iterdir():
-        if f.suffix.lower() not in SUB_EXTS:
+    direct = directory / f"{stem}.srt"
+    if resume_stems is None and direct.is_file():
+        return direct
+    prefix = stem.lower() + "."
+    candidates = []
+    other_media = set()
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if not entry.name.lower().startswith(prefix):
+                continue
+            name, ext = os.path.splitext(entry.name)
+            if ext.lower() in SUB_EXTS and is_source_subtitle_stem(name, stem) and entry.is_file():
+                candidates.append(directory / entry.name)
+            elif (ext.lower() in VIDEO_EXTS | AUDIO_EXTS and name.lower() != stem.lower()
+                  and entry.is_file()):
+                other_media.add(name.lower())
+    excluded = direct.resolve() if resume_stems is not None else None
+    for path in sorted(candidates, key=lambda p: (
+            bool(resume_stems and p.stem.lower() not in resume_stems), p.stem.lower() != stem.lower(), p)):
+        if excluded is not None and path.resolve() == excluded:
             continue
-        if is_source_subtitle_stem(f.stem, stem):
-            return f
+        name = path.stem.lower()
+        if not any(name == other or name.startswith(other + ".") for other in other_media):
+            return path
     return None
 
 
@@ -796,13 +964,18 @@ def match_video_for_subtitle(subtitle: Path, work_dir: Path) -> Optional[Path]:
         if not directory.is_dir():
             continue
         matches = []
-        for video in directory.iterdir():
-            if video.suffix.lower() not in VIDEO_EXTS or not video.is_file():
-                continue
-            name = video.stem.casefold()
-            if stem == name or (stem.startswith(name + ".") and
-                                re.fullmatch(r"[a-z]{2,3}(?:[-.][a-z]{2,4})*", stem[len(name) + 1:])):
-                matches.append(video)
+        # 每次都看目录当前内容，但只检查名称匹配的文件，避免逐个查询无关视频。
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name, ext = os.path.splitext(entry.name)
+                if ext.lower() not in VIDEO_EXTS:
+                    continue
+                name = name.casefold()
+                if stem == name or (stem.startswith(name + ".") and
+                                    re.fullmatch(r"[a-z]{2,3}(?:[-.][a-z]{2,4})*", stem[len(name) + 1:])):
+                    video = directory / entry.name
+                    if video.is_file():
+                        matches.append(video)
         if matches:
             longest = max(len(v.stem) for v in matches)
             best = [v for v in matches if len(v.stem) == longest]

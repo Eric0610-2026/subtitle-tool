@@ -52,14 +52,14 @@ class ModelManagerTest(unittest.TestCase):
 
         with patch.object(local_service, "ensure_running", side_effect=ensure_running) as ensure, \
                 patch.object(self.backend, "model_states", return_value={}):
-            self.backend.change_model("hy-mt2", "load", {})
+            self.backend.change_model("hy-mt3", "load", {})
         ensure.assert_called_once()
         self.assertTrue(any(event["type"] == "model_progress" for event in self.events))
 
     def test_hy_unload_uses_unified_service_cleanup_and_reports_failure(self):
         with patch.object(local_service, "shutdown_service", return_value=(False, "仍在运行")) as shutdown, \
                 patch.object(self.backend, "model_states", return_value={}):
-            self.backend.change_model("hy-mt2", "unload", {})
+            self.backend.change_model("hy-mt3", "unload", {})
         shutdown.assert_called_once()
         log = self.events[0]
         self.assertEqual((log["level"], log["message"]), ("ERROR", "仍在运行"))
@@ -76,7 +76,7 @@ class ModelManagerTest(unittest.TestCase):
                 patch.object(local_service, "is_service_listening", return_value=True):
             states = self.backend.model_states()
         self.assertEqual(states["whisper"], {"loaded": True, "name": "resident"})
-        self.assertEqual(states["hy-mt2"], {"loaded": False, "owned": False, "running": True})
+        self.assertEqual(states["hy-mt3"], {"loaded": False, "owned": False, "running": True})
 
 
 class ServiceCancellationTest(unittest.TestCase):

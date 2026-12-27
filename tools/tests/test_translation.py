@@ -99,7 +99,7 @@ class TestNameGlossary(unittest.TestCase):
             old_fingerprint = hashlib.sha256(json.dumps(
                 names, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
             state = Path(d) / "state.json"
-            state.write_text(json.dumps({"target_lang": "zh", "name_glossary": old_fingerprint,
+            state.write_text(json.dumps({"model": "hy-mt3", "target_lang": "zh", "name_glossary": old_fingerprint,
                                          "done": {"0": "旧误译"},
                                          "originals": {"0": "Ann is here"}}), encoding="utf-8")
             client = TranslationClient(Path(d) / "cache.json", lambda *a: None,
@@ -257,10 +257,28 @@ class TestTranslationClient(unittest.TestCase):
             self.assertEqual(second.translate_blocks([block], "ja", True), ["丙名在看"])
             second._translate_batch.assert_called_once()
 
+    def test_old_model_cache_and_checkpoint_are_not_reused(self):
+        from subtitle_app.srt_utils import sentence_cache_key
+        for metadata in ({}, {"model": "hy-mt2"}):
+            with self.subTest(metadata=metadata), tempfile.TemporaryDirectory() as d:
+                client = self._client(d)
+                self.assertEqual(client.model, "hy-mt3")
+                client.cache[sentence_cache_key("Hello", "hy-mt2", True)] = "旧缓存"
+                state = Path(d) / "resume.json"
+                state.write_text(json.dumps({
+                    **metadata, "target_lang": "zh", "originals": {"0": "Hello"},
+                    "done": {"0": "旧断点"},
+                }), encoding="utf-8")
+                client._translate_batch = MagicMock(return_value=[{"id": 1, "zh": "你好"}])
+                result = client.translate_blocks([SubtitleBlock(1, 0, 1, "Hello")], "en", True, state)
+                client._translate_batch.assert_called_once()
+                self.assertEqual(result, ["你好"])
+                self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["model"], client.model)
+
     def test_changed_name_glossary_does_not_resume_old_translation(self):
         with tempfile.TemporaryDirectory() as d:
             state = Path(d) / "resume.json"
-            state.write_text(json.dumps({"target_lang": "zh", "done": {"0": "モム"},
+            state.write_text(json.dumps({"model": "hy-mt3", "target_lang": "zh", "done": {"0": "モム"},
                                          "originals": {"0": "ぬね"}}), encoding="utf-8")
             client = self._client(d, name_translations={"ぬね": "甲名"})
             block = SubtitleBlock(index=1, start=0, end=1, text="ぬね")
@@ -335,7 +353,7 @@ class TestParagraphContext(unittest.TestCase):
                 ["Start", "Cached", "Middle", "Start", "Restored", "Last"])]
             c.cache[sentence_cache_key("Cached", c.model, True)] = "缓存"
             state = Path(d) / "resume.json"
-            state.write_text(json.dumps({"target_lang": "zh", "originals": {"4": "Restored"},
+            state.write_text(json.dumps({"model": "hy-mt3", "target_lang": "zh", "originals": {"4": "Restored"},
                                          "done": {"4": "恢复"}}), encoding="utf-8")
             calls = []
             c._translate_batch = self._fake_translate(calls)
@@ -566,7 +584,7 @@ class TestApplyBatchTranslations(unittest.TestCase):
             client = TranslationClient(Path(d) / "cache.json", lambda e: None)
             source = "明日は学校に行きます"
             state = Path(d) / "state.json"
-            state.write_text(json.dumps({"target_lang": "zh", "done": {"0": source + "。"},
+            state.write_text(json.dumps({"model": "hy-mt3", "target_lang": "zh", "done": {"0": source + "。"},
                                          "originals": {"0": source}}), encoding="utf-8")
             client.cache[sentence_cache_key(source, client.model, True)] = source + "。"
             client._translate_batch = MagicMock(return_value=[{"id": 1, "zh": "明天去学校"}])
@@ -831,6 +849,38 @@ class TestStopAndBreaker(unittest.TestCase):
                 executor.shutdown(wait=True)
             self.assertEqual(client.cache, {})
 
+    def test_stop_during_repair_ignores_late_result_and_keeps_completed_sentences(self):
+        from subtitle_app.translation import TranslationStopped
+        for plain in (False, True):
+            with self.subTest(plain=plain), tempfile.TemporaryDirectory() as d:
+                client = self._client(d, batch_size=2)
+                stop, release, finished = threading.Event(), threading.Event(), threading.Event()
+                state = Path(d) / "state.json"
+
+                def delayed(*_):
+                    stop.set()
+                    release.wait(5)
+                    finished.set()
+                    return [{"id": 1, "zh": "迟到的响应"}]
+
+                def batch(texts, *_):
+                    if len(texts) == 2:
+                        return [{"id": 1, "zh": "已完成"}, {"id": 2, "zh": "T2"}]
+                    return [{"id": 1, "zh": "T2"}] if plain else delayed()
+
+                client._translate_batch = batch
+                client._call_api_single_plain = MagicMock(side_effect=delayed)
+                try:
+                    with self.assertRaises(TranslationStopped):
+                        client.translate_blocks(self._blocks(2), "en", True, state, stop_check=stop.is_set)
+                    self.assertFalse(finished.is_set())
+                finally:
+                    release.set()
+                    self.assertTrue(finished.wait(3))
+                self.assertEqual(client._call_api_single_plain.call_count, int(plain))
+                self.assertEqual(list(client.cache.values()), ["已完成"])
+                self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["done"], {"0": "已完成"})
+
     def test_empty_batches_trip_breaker(self):
         """连续多批 0 有效译文（全部拒译）→ 空批熔断中止，不再逐句补翻"""
         with tempfile.TemporaryDirectory() as d:
@@ -902,6 +952,35 @@ class TestStopAndBreaker(unittest.TestCase):
         with self.assertRaises(ApiUnavailableError):
             c._translate_batch(["a", "b", "c", "d"])
         self.assertEqual(len(calls), 1, "网络类错误不应触发拆批重试")
+
+    def test_invalid_request_splits_without_repeating_the_same_payload(self):
+        from urllib.error import HTTPError
+
+        for code in (400, 413, 422):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as d, \
+                    patch("subtitle_app.translation.trusted_service", return_value=True) as trusted, \
+                    patch("subtitle_app.translation.time.sleep") as sleep, \
+                    patch("urllib.request.build_opener") as opener:
+                client = self._client(d)
+                request = opener.return_value.open
+                sent = []
+
+                def respond(req, timeout):
+                    batch = json.loads(json.loads(req.data)["messages"][-1]["content"])
+                    sent.append(batch)
+                    if len(batch) > 1:
+                        raise HTTPError(client.endpoint, code, "invalid batch", {}, None)
+                    response = MagicMock()
+                    response.__enter__.return_value.read.return_value = json.dumps(
+                        {"translations": ["译" + batch[0]]}).encode()
+                    return response
+
+                request.side_effect = respond
+                self.assertEqual(client._translate_batch(["One", "Two"]),
+                                 [{"id": 1, "zh": "译One"}, {"id": 2, "zh": "译Two"}])
+                self.assertEqual(sent, [["One", "Two"], ["One"], ["Two"]])
+                self.assertEqual(trusted.call_count, 3)
+                sleep.assert_not_called()
 
     def test_service_http_errors_stop_without_splitting_and_save_progress(self):
         from urllib.error import HTTPError

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """P0/P1 regressions, with isolated files and mocked model/ffmpeg calls."""
+import json
 import os
 import tempfile
 import threading
@@ -8,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from subtitle_app import desktop_backend, translation
+from subtitle_app import desktop_backend, power, translation
 from subtitle_app.config import Config
 from subtitle_app.srt_utils import SubtitleBlock, load_json, save_json, sanitize_blocks, sentence_cache_key
 from subtitle_app.translator import translate_only
@@ -32,6 +33,65 @@ class TestDesktopRegressions(unittest.TestCase):
         self.addCleanup(root_patch.stop)
         self.events = []
         self.backend = desktop_backend.DesktopBackend(lambda message: self.events.append(message["event"]))
+
+    def test_energy_excludes_pauses_and_missing_samples_and_splits_sources(self):
+        with patch.object(power, "time") as clock:
+            clock.monotonic.side_effect = [0, 1, 4, 5, 100, 102, 104, 106, 108, 110, 140]
+            energy = power.EnergyUsage()
+            energy.sample({"source": "CPU + GPU", "watts": 40})
+            energy.sample({"source": "CPU + GPU", "watts": 80})
+            energy.pause()
+            energy.sample({"source": "GPU", "watts": 300})
+            energy.resume()
+            energy.sample({"source": "电池放电", "watts": 50})
+            energy.sample({"source": "CPU", "watts": 10})
+            energy.sample({"source": "", "watts": None})
+            energy.sample({"source": "CPU", "watts": 20})
+            energy.sample({"source": "CPU", "watts": 20})
+            result = energy.finish()
+        self.assertAlmostEqual(result["by_source"]["CPU + GPU"], (40 + 3 * 60 + 80) / 3600)
+        self.assertAlmostEqual(result["by_source"]["电池放电"], 200 / 3600)
+        self.assertAlmostEqual(result["by_source"]["CPU"], 60 / 3600)
+        self.assertAlmostEqual(result["wh"], 560 / 3600)
+        self.assertTrue(result["partial"])
+        self.assertIsNone(power.EnergyUsage().finish()["wh"])
+
+    def test_power_uses_one_meter_or_available_components_without_double_counting(self):
+        monitor = power.HardwareMonitor.__new__(power.HardwareMonitor)
+        monitor.query, monitor.meter, monitor.package = 1, 2, 3
+        monitor.pdh = Mock()
+        monitor.pdh.PdhCollectQueryData.return_value = 0
+        with patch.object(power, "_battery_watts", side_effect=[90, None, None, None, None]), \
+                patch.object(power, "_gpus", return_value=[{"watts": 45}, {"watts": 15}]) as gpus, \
+                patch.object(monitor, "_watts", side_effect=[95, 20, 95, 20, None, 20, None, None, None, None]):
+            for expected in [("电池放电", 90), ("系统电表", 95), ("CPU + GPU", 80), ("GPU", 60)]:
+                reading = monitor.sample()
+                self.assertEqual((reading["source"], reading["watts"]), expected)
+            gpus.return_value = []
+            self.assertIsNone(monitor.sample()["watts"])
+
+    def test_energy_survives_results_save_and_resets_on_next_launch(self):
+        backend = self.backend
+        video = self.root / "clip.mkv"
+        video.touch()
+
+        def extract(*args):
+            backend.energy.sample({"source": "CPU + GPU", "watts": 72})
+            return None, "mock failure"
+
+        with patch.object(power, "time") as clock, \
+                patch("subtitle_app.muxer.extract_embedded_subtitle", side_effect=extract):
+            clock.monotonic.side_effect = [0, 2, 5, 10, 11, 12]
+            for seconds in (5, 2):
+                backend.launch("extract", backend.process_media, "extract", [(video, None)], "mock", False)
+                backend.task.join(3)
+                self.assertFalse(backend.task.is_alive())
+                result = load_json(backend.results_path)["energy"]
+                self.assertAlmostEqual(result["wh"], 72 * seconds / 3600)
+                self.assertFalse(result["partial"])
+                event = [e for e in self.events if e["type"] == "results"][-1]
+                self.assertEqual(result, event["summary"]["energy"])
+                self.assertIsNone(backend.energy)
 
     def test_language_correction_restarts_only_confirmed_media_and_preserves_old_files(self):
         backend = self.backend
@@ -357,6 +417,49 @@ class TestDesktopRegressions(unittest.TestCase):
         self.assertIsNone(restored.task)
         restored.change_queue("remove", list(map(str, paths)))
         self.assertEqual(desktop_backend.DesktopBackend(Mock()).jobs, [])
+
+    def test_damaged_queue_keeps_complete_paths_and_backs_up_only_before_saving(self):
+        queue = self.backend.queue_path
+        queue.parent.mkdir(exist_ok=True)
+        paths = [str(self.root / f"视频{i}.mp4") for i in range(3)]
+        content = json.dumps(paths, ensure_ascii=False).encode("utf-8-sig")
+        queue.write_bytes(content)
+        initial = desktop_backend.DesktopBackend(Mock())
+        self.assertEqual(list(map(str, initial.jobs)), paths)
+        self.assertFalse(initial._queue_warning)
+        original = content[:content.rfind("视频".encode()) + 1]
+        queue.write_bytes(original)
+        restored = desktop_backend.DesktopBackend(Mock())
+        self.assertEqual(list(map(str, restored.jobs)), paths[:2])
+        self.assertTrue(any("恢复 2 项" in w for w in restored.initial_state()["warnings"]))
+        backup = queue.with_name("desktop_queue.recovery.json")
+        self.assertFalse(backup.exists())
+        with patch.object(desktop_backend, "_copy_unique_backup", side_effect=OSError("disk full")):
+            restored.change_queue("remove", paths[:1])
+        self.assertEqual(queue.read_bytes(), original)
+        self.assertFalse(backup.exists())
+        restored.publish_queue()
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(load_json(queue), paths[1:2])
+        self.assertEqual(desktop_backend.DesktopBackend(Mock()).jobs, [Path(paths[1])])
+
+    def test_corrupt_cache_cannot_break_desktop_protocol_or_replace_external_edits(self):
+        queue = self.backend.queue_path
+        queue.parent.mkdir(exist_ok=True)
+        valid = str(self.root / "valid.wav")
+        invalid = str(self.root / "bad\ud800.mp4")
+        queue.write_text(json.dumps([invalid, None, valid]), encoding="utf-8")
+        self.backend.history_path.write_text(json.dumps({"ignored": [invalid, valid]}), encoding="utf-8")
+        self.backend.results_path.write_text('{"seconds":NaN}', encoding="utf-8")
+        restored = desktop_backend.DesktopBackend(Mock())
+        state = restored.initial_state()
+        self.assertEqual([row["path"] for row in state["jobs"]], [valid])
+        self.assertTrue(state["jobs"][0]["ignored"])
+        self.assertEqual(state["results"], {})
+        json.dumps(state, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        queue.write_bytes(b'["external"]')
+        restored.change_queue("remove", [valid])
+        self.assertEqual(queue.read_bytes(), b'["external"]')
 
     def test_resume_continues_next_translation_batch_without_replay(self):
         backend = self.backend
@@ -801,6 +904,93 @@ class TestDesktopRegressions(unittest.TestCase):
         self.assertTrue(subtitle.exists())
         self.assertTrue(self.events[-1]["failed"])
 
+    def test_manual_embed_waits_for_all_users_of_a_shared_subtitle(self):
+        for failed in (None, 0, 1):
+            with self.subTest(failed=failed):
+                shared = self.root / "shared.srt"
+                shared.write_bytes(b"captions")
+                videos = [self.root / f"part{i}.mp4" for i in range(2)]
+                for video in videos:
+                    video.write_bytes(b"original")
+
+                def embed(video, sub, *args, **kwargs):
+                    self.assertEqual(sub.read_bytes(), b"captions")
+                    if videos.index(video) == failed:
+                        return None, False
+                    result = video.with_suffix(".mkv")
+                    result.write_bytes(b"ok")
+                    return result, True
+
+                with patch.object(desktop_backend.muxer, "embed_subtitles_to_video", side_effect=embed) as mux:
+                    self.backend.process_media("embed", [(v, shared) for v in videos], "mock", False)
+                self.assertEqual(mux.call_count, 2)
+                self.assertEqual(shared.exists(), failed is not None)
+                self.assertEqual(self.events[-1]["failed"], failed is not None)
+                self.assertEqual([v.exists() for v in videos], [failed == i for i in range(2)])
+
+    def test_manual_embed_keeps_new_or_updated_transcript_journal(self):
+        for existing in (True, False):
+            with self.subTest(existing=existing):
+                video = self.root / f"v-{existing}.mp4"
+                video.write_bytes(b"video")
+                sub = video.with_suffix(".partial.srt")
+                sub.write_bytes(b"snapshot")
+                journal = desktop_backend.CheckpointJournal(sub)
+                if existing:
+                    journal.start()
+
+                def embed(*args, **kwargs):
+                    if not existing:
+                        journal.start()
+                    journal.append({"count": 1, "tail_ms": 1500, "segments": [[2000, 3000, "new"]]})
+                    result = video.with_suffix(".mkv")
+                    result.write_bytes(b"ok")
+                    return result, True
+
+                with patch.object(desktop_backend.muxer, "embed_subtitles_to_video", side_effect=embed):
+                    self.backend.process_media("embed", [(video, sub)], "mock", False)
+                self.assertTrue(self.events[-1]["failed"])
+                self.assertEqual(video.read_bytes(), b"video")
+                self.assertEqual(sub.read_bytes(), b"snapshot")
+                self.assertEqual(list(journal.records())[0]["segments"][0][-1], "new")
+
+    def test_pause_preserves_skip_edits_and_leaves_invalid_edits_open(self):
+        from subtitle_app.translator import PauseResponse
+        response = PauseResponse()
+        backend = self.backend
+        backend.request_pause({"type": "pause_before_embed", "response": response})
+        token = backend.pause[0]
+        with self.assertRaisesRegex(ValueError, "字幕"):
+            backend.finish_pause(token, "embed", "not an srt")
+        self.assertFalse(response.event.is_set())
+        edited = "1\n00:00:00,000 --> 00:00:01,000\nedited\n"
+        backend.finish_pause(token, "skip", edited)
+        self.assertTrue(response.event.is_set())
+        self.assertEqual((response.action, response.modified_text), ("skip", edited))
+
+    def test_manual_embed_checks_sources_and_continues_after_one_file_changes(self):
+        records = []
+        for index in (1, 2):
+            video, sub = (self.root / f"clip{index}.{ext}" for ext in ("mp4", "srt"))
+            for path in (video, sub):
+                path.write_bytes(b"source")
+            records.append((video, sub))
+
+        def embed(video, sub, *args, **kwargs):
+            if video == records[0][0]:
+                sub.write_bytes(b"user changes")
+            result = video.with_suffix(".mkv")
+            result.write_bytes(b"output")
+            return result, True
+
+        with patch.object(desktop_backend.muxer, "embed_subtitles_to_video", side_effect=embed):
+            self.backend.process_media("embed", records, "mock", False)
+        self.assertEqual(records[0][0].read_bytes(), b"source")
+        self.assertEqual(records[0][1].read_bytes(), b"user changes")
+        self.assertFalse(any(path.exists() for path in records[1]))
+        self.assertTrue(self.events[-1]["failed"])
+        self.assertIn("1/2", self.events[-1]["message"])
+
 
 class TestTranslationRegressions(unittest.TestCase):
     def test_short_cues_do_not_accumulate_drift(self):
@@ -848,7 +1038,7 @@ class TestTranslationRegressions(unittest.TestCase):
             root = Path(directory)
             client = translation.TranslationClient(root / "cache.json", lambda e: None, target_lang="en")
             state = root / "state.json"
-            save_json(state, {"target_lang": "zh", "originals": {"0": "Hello"}, "done": {"0": "旧译文"}})
+            save_json(state, {"model": client.model, "target_lang": "zh", "originals": {"0": "Hello"}, "done": {"0": "旧译文"}})
             blocks = [SubtitleBlock(1, 0, 1, "Hello")]
             with patch.object(client, "_translate_batch", return_value=[{"id": 1, "zh": "new translation"}]) as call:
                 result = client.translate_blocks(blocks, "fr", True, state)

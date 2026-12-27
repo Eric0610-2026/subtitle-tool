@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import traceback
+from collections import Counter
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -17,7 +18,8 @@ from .checkpoints import CheckpointJournal, replay_transcript
 from .config import cfg
 from .handoff import HANDOFF_PORT, decode_handoff_request
 from .pipeline import SubtitleWorker
-from .translator import _progress_file_lock, load_history
+from .power import EnergyUsage, HardwareMonitor
+from .translator import _copy_unique_backup, _progress_file_lock, load_history
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "subtitle_app" / "config.json"
@@ -42,6 +44,38 @@ logger = logging.getLogger(__name__)
 
 def find_tool(name):
     return srt.find_tool(f"{name}.exe", ROOT) or srt.find_tool(name, ROOT)
+
+
+def _queue_entries(raw: bytes) -> tuple[list, bool]:
+    """完整文件照常解析，截断时仅保留数组开头能连续读出的完整值。"""
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        text = error.object[:error.start].decode("utf-8-sig")
+    else:
+        try:
+            values = json.loads(text)
+            return (values, False) if isinstance(values, list) else ([], True)
+        except (ValueError, RecursionError):
+            pass
+    header = re.match(r"\s*\[\s*", text)
+    if not header:
+        return [], True
+    decoder = json.JSONDecoder()
+    delimiter = re.compile(r"\s*,\s*")
+    values = []
+    pos = header.end()
+    while pos < len(text):
+        try:
+            value, pos = decoder.raw_decode(text, pos)
+        except (ValueError, RecursionError):
+            break
+        values.append(value)
+        separator = delimiter.match(text, pos)
+        if not separator:
+            break
+        pos = separator.end()
+    return values, True
 
 
 def _history_paths(values: list[str]) -> set[Path]:
@@ -108,11 +142,10 @@ class DesktopBackend:
         self.lock = threading.RLock()
         self.queue_path = ROOT / "cache" / "desktop_queue.json"
         self.results_path = ROOT / "cache" / "last_results.json"
-        saved = srt.load_json(self.queue_path, [])
-        paths = (Path(value) for value in saved if isinstance(value, str) and "\x00" not in value) \
-            if isinstance(saved, list) else ()
-        self.jobs = list(dict.fromkeys(path for path in paths
-                                      if path.is_absolute() and path.suffix.lower() in MEDIA_EXTS))
+        self._queue_warning = ""
+        self._queue_read_failed = False
+        self._damaged_queue = None
+        self.jobs = self._restore_queue()
         self.saved_jobs = tuple(self.jobs)
         self.queue_deltas = False
         self.unchecked: set[Path] = set()
@@ -122,6 +155,9 @@ class DesktopBackend:
         self.paused_at = None
         self.paused_seconds = 0.0
         self.results = None
+        self.energy = None
+        self.monitor_visible = True
+        self.monitor_wake = threading.Event()
         self.batch_paths = set()
         self.task = None
         self.settled = False
@@ -160,6 +196,16 @@ class DesktopBackend:
     def initial_state(self):
         warnings = [f"未找到 {tool}，请检查项目 tools 目录或系统 PATH"
                     for tool in ("ffmpeg", "ffprobe") if not find_tool(tool)]
+        if self._queue_warning:
+            warnings.append(self._queue_warning)
+        results = srt.load_json(self.results_path)
+        try:
+            if not isinstance(results, dict):
+                raise ValueError("处理结果不是对象")
+            json.dumps(results, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (ValueError, RecursionError):
+            results = {}
+            warnings.append("上次处理结果含无效数据，本次未显示该记录。")
         if not self.settings["model_dir"] or not (Path(self.settings["model_dir"]) / "model.bin").is_file():
             warnings.append(f"未找到 Whisper 的 model.bin：{self.settings['model_dir']}")
         defaults = srt.load_json(CONFIG.with_name("config.example.json")).get("theme", {})
@@ -175,7 +221,7 @@ class DesktopBackend:
             themes["light"].pop("header")
         return {
             "settings": self.settings, "jobs": self.queue(), "busy": self.task_kind,
-            "results": srt.load_json(self.results_path),
+            "results": results,
             "warnings": warnings, "handoffPort": HANDOFF_PORT,
             "media": [ext[1:] for ext in MEDIA_EXTS],
             "videos": [ext[1:] for ext in sorted(srt.VIDEO_EXTS)],
@@ -213,6 +259,24 @@ class DesktopBackend:
         self.log("设置已永久保存" if permanent else "设置已应用（本次运行有效）")
         return updated
 
+    def _restore_queue(self) -> list[Path]:
+        try:
+            original = self.queue_path.read_bytes()
+        except FileNotFoundError:
+            return []
+        except OSError:
+            self._queue_read_failed = True
+            self._queue_warning = "待处理队列无法读取，已禁止覆盖原文件。本次队列更改无法保存。"
+            return []
+        entries, damaged = _queue_entries(original)
+        paths = (Path(value) for value in entries if srt.valid_saved_path(value))
+        jobs = list(dict.fromkeys(path for path in paths
+                                  if path.is_absolute() and path.suffix.lower() in MEDIA_EXTS))
+        if damaged or len(jobs) != len(entries):
+            self._damaged_queue = original
+            self._queue_warning = f"待处理队列含异常数据，已恢复 {len(jobs)} 项。首次改写前会备份原文件。"
+        return jobs
+
     def _queue_row(self, path: Path, size: int | None = None) -> dict:
         return {"path": str(path), "name": path.name, "size": srt.fmt_file_size(path, size),
                 "audio": path.suffix.lower() in srt.AUDIO_EXTS,
@@ -236,6 +300,16 @@ class DesktopBackend:
         snapshot = tuple(self.jobs)
         if snapshot != self.saved_jobs:
             try:
+                if self._queue_read_failed:
+                    raise OSError(self._queue_warning)
+                if self._damaged_queue is not None:
+                    if self.queue_path.read_bytes() != self._damaged_queue:
+                        raise OSError("待处理队列已被外部修改，已保留磁盘上的文件")
+                    backup = _copy_unique_backup(self.queue_path, self.queue_path.parent,
+                                                 "desktop_queue.recovery.json")
+                    self._damaged_queue = None
+                    self._queue_warning = f"原待处理队列已备份至 {backup.name}"
+                    self.log(self._queue_warning, "WARNING")
                 srt.save_json(self.queue_path, list(map(str, snapshot)), indent=None)
                 self.saved_jobs = snapshot
             except OSError as error:
@@ -376,11 +450,7 @@ class DesktopBackend:
             for directory in (file.parent / stem, file.parent):
                 if not directory.is_dir():
                     continue
-                direct = directory / f"{stem}.srt"
-                if direct.is_file():
-                    return DesktopBackend.preview(str(direct))
-                found = min((p for p in directory.iterdir() if p.suffix.lower() == ".srt"
-                             and srt.is_source_subtitle_stem(p.stem, stem) and p.is_file()), default=None)
+                found = srt.find_existing_subtitle(file, directory=directory)
                 if found:
                     return DesktopBackend.preview(str(found))
             return {"text": "", "path": None}
@@ -422,6 +492,36 @@ class DesktopBackend:
         if self.closing or self.task_kind is not None:
             raise RuntimeError("请等待当前任务结束")
 
+    def set_monitor_visible(self, visible):
+        self.monitor_visible = visible
+        self.monitor_wake.set()
+
+    def monitor_hardware(self):
+        monitor = HardwareMonitor()
+        try:
+            while not self.closing:
+                self.monitor_wake.clear()
+                with self.lock:
+                    energy = self.energy
+                    visible = self.monitor_visible
+                if not visible and energy is None:
+                    self.monitor_wake.wait()
+                    continue
+                try:
+                    reading = monitor.sample()
+                except Exception:
+                    logger.debug("硬件采样失败", exc_info=True)
+                    reading = {"type": "hardware", "devices": [], "source": "", "watts": None}
+                with self.lock:
+                    if energy is not None and energy is self.energy:
+                        energy.sample(reading)
+                if self.monitor_visible and not self.closing:
+                    self.emit(reading)
+                idle_interval = 3 if reading["devices"] or reading["watts"] else 30
+                self.monitor_wake.wait(2 if energy else idle_interval)
+        finally:
+            monitor.close()
+
     def launch(self, kind, handler, *args):
         self.require_idle()
         self.worker.stop_requested = False
@@ -429,6 +529,9 @@ class DesktopBackend:
         self.task_kind = kind
         self.paused_seconds = 0.0
         self.results = None
+        if kind in {"pipeline", "embed", "extract"}:
+            self.energy = EnergyUsage()
+            self.monitor_wake.set()
         self.task = threading.Thread(target=self.run_task, args=(handler, args), daemon=True)
         self.emit({"type": "busy", "kind": kind})
         self.task.start()
@@ -463,9 +566,13 @@ class DesktopBackend:
         with self.lock:
             self.settled = True
             stopped = self.worker.stop_requested
+            energy = self.energy.finish() if self.energy else None
+            self.energy = None
         if self.results is None:
             return stopped
         summary = self.results.summary(stopped, error)
+        if energy is not None:
+            summary["energy"] = energy
         self.results = None
         try:
             srt.save_json(self.results_path, summary)
@@ -489,6 +596,9 @@ class DesktopBackend:
                     if self.results and self.results.current is not None:
                         self.results.since += duration
                     self.paused_at = None
+                    if self.energy and not self.worker.stop_requested:
+                        self.energy.resume()
+                        self.monitor_wake.set()
                 self.resume.notify_all()
             self.emit({"type": "hold", "state": "pending" if value else "running"})
 
@@ -496,6 +606,8 @@ class DesktopBackend:
         with self.resume:
             if self.hold and self.paused_at is None:
                 self.paused_at = time.monotonic()
+                if self.energy:
+                    self.energy.pause()
                 self.emit({"type": "hold", "state": "paused"})
             while self.hold and not self.worker.stop_requested:
                 self.resume.wait()
@@ -653,11 +765,16 @@ class DesktopBackend:
                 return
             token = time.monotonic()
             self.pause = (token, event["response"])
+            if self.energy:
+                self.energy.pause()
             self.emit({key: value for key, value in event.items() if key != "response"} | {"token": token})
 
     def clear_pause(self):
         if self.pause:
             self.pause = None
+            if self.energy and not self.worker.stop_requested:
+                self.energy.resume()
+                self.monitor_wake.set()
             self.emit({"type": "pause_closed"})
 
     def finish_pause(self, token, action, text=None):
@@ -665,8 +782,10 @@ class DesktopBackend:
             return
         if time.monotonic() < token + 3600:
             _, response = self.pause
+            if text is not None and not any(block.text.strip() for block in srt.parse_srt_text(text)):
+                raise ValueError("未找到带时间轴和正文的字幕，请检查编辑内容后重试")
             response.action = "skip" if action == "skip" else "embed"
-            response.modified_text = text if action == "embed" else None
+            response.modified_text = text
             response.event.set()
         self.clear_pause()
 
@@ -688,11 +807,11 @@ class DesktopBackend:
         loaded = local_service.is_service_running()
         owned = local_service.is_owned_service_running()
         return {"whisper": {"loaded": name is not None, "name": name},
-                "hy-mt2": {"loaded": loaded, "owned": owned, "running":
+                "hy-mt3": {"loaded": loaded, "owned": owned, "running":
                            loaded or owned or local_service.is_service_listening()}}
 
     def operate_model(self, model, action):
-        if model not in {"whisper", "hy-mt2"} or action not in {"load", "unload"}:
+        if model not in {"whisper", "hy-mt3"} or action not in {"load", "unload"}:
             raise ValueError("模型操作无效")
         self.launch("model", self.change_model, model, action, self.settings)
 
@@ -712,11 +831,11 @@ class DesktopBackend:
                 ok, detail, _ = local_service.ensure_running(
                     stop_check=lambda: self.worker.stop_requested,
                     on_progress=lambda sec: self.emit({
-                        "type": "model_progress", "message": f"等待 Hy-MT2 加载，已用 {sec} 秒",
+                        "type": "model_progress", "message": f"等待 Hy-MT3 加载，已用 {sec} 秒",
                     }))
             else:
                 ok, detail = local_service.shutdown_service()
-            self.log(detail or "Hy-MT2 已就绪", "INFO" if ok else "ERROR")
+            self.log(detail or "Hy-MT3 已就绪", "INFO" if ok else "ERROR")
         self.emit({"type": "models", "states": self.model_states()})
 
     @staticmethod
@@ -748,6 +867,9 @@ class DesktopBackend:
     def process_media(self, kind, records, ffmpeg, convert):
         self.results = RunResults(kind)
         self.results.add(video for video, _ in records)
+        # 一份字幕可以配给不同视频。失败或停止的配对仍需要原字幕才能重试。
+        remaining = Counter(sub for _, sub in records if sub is not None)
+        subtitle_inputs = {}
         success = 0
         converted = 0
         self.emit({"type": "batch", "total": len(records), "first": True})
@@ -758,43 +880,60 @@ class DesktopBackend:
             reason = ""
             self.log(f"[{index}/{len(records)}] {video.name}")
             args = (ffmpeg, self.emit, self.register_proc, self.worker._unregister_proc)
-            if kind == "embed":
-                result, trusted = muxer.embed_subtitles_to_video(video, subtitle, *args, stop_check=self.checkpoint)
-                if self.checkpoint():
-                    break
-                if result and result.is_file() and trusted:
-                    success += 1
-                    self.results.output(result)
-                    self.emit({"type": "output_path", "path": str(result)})
-                    self.delete_media_sources(result, video, subtitle)
-                elif not self.worker.stop_requested:
-                    reason = "嵌入失败或时长未通过验证，已保留源文件"
-                    self.log(f"{reason}：{video.name}", "WARNING")
-            else:
-                result, detail = muxer.extract_embedded_subtitle(video, *args)
-                if result and result.is_file():
-                    success += 1
-                    self.results.output(result)
-                    self.emit({"type": "output_path", "path": str(result)})
-                    self.log(detail)
-                    if convert and not self.checkpoint():
-                        mp4, trusted = muxer.convert_to_mp4(video, *args, stop_check=self.checkpoint)
-                        if self.checkpoint():
-                            break
-                        if mp4 and mp4.is_file():
-                            self.results.output(mp4)
-                            self.emit({"type": "output_path", "path": str(mp4)})
-                        if trusted and mp4 and mp4.is_file():
-                            converted += 1
-                            self.delete_media_sources(mp4, video)
-                        elif not self.worker.stop_requested:
-                            reason = "字幕已提取，转换失败或时长未通过验证，已保留源文件"
-                            self.log(f"{reason}：{video.name}", "WARNING")
-                elif not self.worker.stop_requested:
-                    reason = detail
-                    self.log(f"提取失败：{video.name} · {detail}", "WARNING")
+            try:
+                required = {video: srt.file_stamp(video)}
+                if kind == "embed":
+                    if subtitle not in subtitle_inputs:
+                        sources = {subtitle: srt.file_stamp(subtitle)}
+                        if subtitle.name.lower().endswith(".partial.srt"):
+                            delta = CheckpointJournal(subtitle).path
+                            try:
+                                sources[delta] = srt.file_stamp(delta)
+                            except FileNotFoundError:
+                                sources[delta] = None
+                        subtitle_inputs[subtitle] = sources
+                    else:
+                        srt.require_unchanged(subtitle_inputs[subtitle])
+                    required.update(subtitle_inputs[subtitle])
+                    result, trusted = muxer.embed_subtitles_to_video(video, subtitle, *args, stop_check=self.checkpoint)
+                    if self.checkpoint():
+                        break
+                    if result and result.is_file() and trusted:
+                        self.media_output(result, required)
+                        remaining[subtitle] -= 1
+                        cleanup = (video, subtitle) if not remaining[subtitle] else (video,)
+                        self.delete_media_sources(result, required, *cleanup)
+                        success += 1
+                    else:
+                        reason = "嵌入失败或输出未通过验证，已保留源文件"
+                else:
+                    result, detail = muxer.extract_embedded_subtitle(video, *args, self.checkpoint)
+                    if result and result.is_file():
+                        self.media_output(result, required)
+                        success += 1
+                        self.log(detail)
+                        if convert and not self.checkpoint():
+                            srt.require_unchanged(required)
+                            mp4, trusted = muxer.convert_to_mp4(
+                                video, *args, stop_check=self.checkpoint, required=required)
+                            if self.checkpoint():
+                                break
+                            if mp4 and mp4.is_file():
+                                self.media_output(mp4, required)
+                            if trusted and mp4 and mp4.is_file():
+                                if mp4 != video:
+                                    self.delete_media_sources(mp4, required, video)
+                                converted += 1
+                            else:
+                                reason = "字幕已提取，转换失败或输出未通过验证，已保留源文件"
+                    else:
+                        reason = f"提取失败：{detail}"
+            except (OSError, ValueError, RuntimeError) as error:
+                reason = str(error)
             if self.checkpoint():
                 break
+            if reason:
+                self.log(f"{reason}：{video.name}", "WARNING")
             self.results.end("失败" if reason else "成功", reason)
             self.emit({"type": "media_progress", "index": index, "total": len(records)})
         total = len(records)
@@ -807,21 +946,38 @@ class DesktopBackend:
         self.emit({"type": "done", "stopped": stopped,
                    "failed": failed, "message": message})
 
-    def delete_media_sources(self, result, *sources):
-        with self.lock:
-            for source in sources:
-                if not self.worker.stop_requested and source.resolve() != result.resolve():
-                    try:
-                        source.unlink()
-                        if source.name.lower().endswith(".partial.srt"):
-                            CheckpointJournal(source).clear()
-                        self.log(f"已删除源文件：{source.name}")
-                    except OSError as error:
-                        self.log(f"删除源文件失败：{error}", "WARNING")
+    def media_output(self, result, required):
+        required[result] = srt.file_stamp(result)
+        self.results.output(result)
+        self.emit({"type": "output_path", "path": str(result)})
+        srt.require_unchanged(required)
+
+    def delete_media_sources(self, result, required, *sources):
+        for source in sources:
+            if self.checkpoint():
+                return
+            if source.resolve() == result.resolve():
+                continue
+            srt.require_unchanged(required)
+            if self.worker.stop_requested:
+                return
+            try:
+                source.unlink()
+                required.pop(source)
+                if source.name.lower().endswith(".partial.srt"):
+                    journal = CheckpointJournal(source)
+                    if required.get(journal.path) is not None:
+                        srt.require_unchanged({journal.path: required[journal.path]})
+                        journal.clear()
+                self.log(f"已删除源文件：{source.name}")
+            except OSError as error:
+                self.log(f"删除源文件失败：{error}", "WARNING")
+
 
     def close(self):
         with self.lock:
             self.closing = True
+            self.monitor_wake.set()
             self.stop()
         if self.task:
             self.task.join()
@@ -829,7 +985,7 @@ class DesktopBackend:
             self.worker.transcriber.release_model()
         ok, detail = local_service.shutdown_service()
         if not ok:
-            self.log(f"退出时关闭 Hy-MT2 失败：{detail}", "WARNING")
+            self.log(f"退出时关闭 Hy-MT3 失败：{detail}", "WARNING")
 
 
 def main():
@@ -853,10 +1009,11 @@ def main():
         level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
     backend = DesktopBackend(send)
+    threading.Thread(target=backend.monitor_hardware, name="power-monitor", daemon=True).start()
     commands = {name: getattr(backend, name) for name in (
         "initial_state", "save_settings", "add", "change_queue", "handoff", "history", "remove_history",
         "cache", "preview", "analyze", "save_preview", "start_processing", "finish_pause", "set_paused", "stop",
-        "model_states", "operate_model", "match", "start_media",
+        "model_states", "operate_model", "match", "start_media", "set_monitor_visible",
     )}
     try:
         for line in requests:

@@ -332,6 +332,29 @@ class TestFileSize(unittest.TestCase):
 
 
 class TestFindSubtitle(unittest.TestCase):
+    def test_exact_and_language_suffixes_do_not_steal_another_episode(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            video = root / "Series.mp4"
+            video.touch()
+            for name in ("Series.part2.en.srt", "Series.001.srt", "Series.S02E03.srt",
+                         "Series.extended.en.srt", "Series.bak.srt", "Series.en.edited.srt"):
+                (root / name).touch()
+            (root / "Series.ja.srt").mkdir()
+            self.assertIsNone(find_existing_subtitle(video))
+            other = root / "Series.jp.mp4"
+            other.touch()
+            original = root / "Series.jp.en.srt"
+            original.touch()
+            self.assertEqual(find_existing_subtitle(other), original)
+            self.assertIsNone(find_existing_subtitle(video))
+            language = root / "Series.zh-Hans.srt"
+            language.touch()
+            self.assertEqual(find_existing_subtitle(video), language)
+            exact = root / "Series.srt"
+            exact.touch()
+            self.assertEqual(find_existing_subtitle(video), exact)
+
     def test_find_existing_and_match_video(self):
         """find_existing / match_video 基本行为 + 忽略 .partial.srt 断点"""
         with tempfile.TemporaryDirectory() as d:
@@ -348,7 +371,18 @@ class TestFindSubtitle(unittest.TestCase):
             mv = mv_dir / "movie.srt"
             mv.write_text("1\n00:00:01,000 --> 00:00:02,000\nhi\n")
             (mv_dir / "movie.mp4").write_text("x")
-            self.assertEqual(match_video_for_subtitle(mv, mv_dir), mv_dir / "movie.mp4")
+            (mv_dir / "movie.avi").mkdir()
+            (mv_dir / "other.mkv").touch()
+            checked = []
+            is_file = Path.is_file
+
+            def check_file(path):
+                checked.append(path.name)
+                return is_file(path)
+
+            with patch.object(Path, "is_file", check_file):
+                self.assertEqual(match_video_for_subtitle(mv, mv_dir), mv_dir / "movie.mp4")
+            self.assertNotIn("other.mkv", checked)
             # 含点号文件名（剧集类常见）：前缀匹配，不得在第一个点截断
             dot_dir = d / "dot"; dot_dir.mkdir()
             sub = dot_dir / "Mr.Robot.S01E01.720p.zh.srt"
@@ -425,6 +459,46 @@ class TestWrapSubtitleText(unittest.TestCase):
                     write_srt(path, blocks, texts)
                     self.assertEqual([b.text for b in parse_srt(path)], texts)
                 self.assertEqual(original.text, source)
+
+    def test_sentence_groups_merge_short_pairs_and_fall_back_without_losing_text(self):
+        block = SubtitleBlock(9, 1, 3, "Hi. Yes. Good night.")
+        target = "你好。是的。晚安。"
+        pairs = [("Hi.", "你好。"), ("Yes.", "是的。"), ("Good night.", "晚安。")]
+        indexes = []
+        rows, texts = split_bilingual_subtitles([block], [target], 11, source_indexes=indexes,
+                                                sentence_pairs={9: pairs})
+        self.assertEqual(texts, ["Hi. Yes.\n你好。是的。", "Good night.\n晚安。"])
+        self.assertEqual(indexes, [0, 0])
+        self.assertEqual(rows[0].end, rows[1].start)
+        for invalid in (pairs[:-1], [("Hi.", "不同。"), *pairs[1:]]):
+            self.assertEqual(split_bilingual_subtitles([block], [target], 11, sentence_pairs={9: invalid}),
+                             split_bilingual_subtitles([block], [target], 11))
+        # 原、译各有一侧很长，句对切分要三段，但该时间窗只能容纳两段。
+        short = SubtitleBlock(4, 0, 0.002, "Abcdef. Hi.")
+        result = split_bilingual_subtitles([short], ["好。请早点回来。"], 6,
+                                            sentence_pairs={4: [("Abcdef.", "好。"), ("Hi.", "请早点回来。")]})
+        self.assertEqual(result, split_bilingual_subtitles([short], ["好。请早点回来。"], 6))
+
+    def test_bilingual_breaks_prefer_words_and_never_overflow_after_trimming(self):
+        block = SubtitleBlock(1, 0, 4, "I will wait for you at the station.")
+        with patch("subtitle_app.srt_utils._cjk_word_breaks", return_value={1, 2, 3, 5, 6, 7, 8}):
+            _, lines = split_bilingual_subtitles([block], ["我会在车站等你。"])
+        self.assertEqual([line.splitlines()[1] for line in lines], ["我会在", "车站等你。"])
+        with patch("subtitle_app.srt_utils._system_word_breaker", return_value=None):
+            _, fallback = split_bilingual_subtitles([block], ["我会在车站等你。"])
+        self.assertEqual("".join(line.splitlines()[1] for line in fallback), "我会在车站等你。")
+        _, narrow = split_bilingual_subtitles([SubtitleBlock(1, 0, 2, "a bcd")], ["甲乙丙丁戊"], 1)
+        self.assertTrue(all(len(part) == 1 for line in narrow for part in line.splitlines()))
+        self.assertEqual("".join(line[-1] for line in narrow), "甲乙丙丁戊")
+
+    def test_cjk_word_boundaries_are_python_character_offsets(self):
+        from subtitle_app.srt_utils import _cjk_word_breaks, _system_word_breaker
+        if not _system_word_breaker():
+            self.skipTest("当前系统没有 ICU 分词接口")
+        line = "🚃火车站𠮷野"
+        offsets = _cjk_word_breaks(line)
+        self.assertIn(len(line), offsets)
+        self.assertTrue(all(0 < n <= len(line) for n in offsets))
 
     def test_bilingual_short_disabled_missing_and_uneven_text(self):
         block = SubtitleBlock(3, 0, 2, "あ、" * 23)

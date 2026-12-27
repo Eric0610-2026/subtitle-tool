@@ -14,7 +14,7 @@ from subtitle_app.config import cfg
 
 def setUpModule():
     # 所有调度测试隔离用户正在运行的服务，单个测试可再覆盖返回值。
-    cleanup = patch("subtitle_app.local_service.shutdown_service", return_value=(True, "Hy-MT2 已卸下"))
+    cleanup = patch("subtitle_app.local_service.shutdown_service", return_value=(True, "Hy-MT3 已卸下"))
     cleanup.start()
     unittest.addModuleCleanup(cleanup.stop)
 
@@ -206,6 +206,24 @@ class TestTranscribeStage(unittest.TestCase):
             srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nHi\n", encoding="utf-8")
             result = self.w._transcribe_stage(srt, 1, 1, self.base_opts)
             self.assertIsNone(result)
+
+    @patch("subtitle_app.pipeline.find_tool")
+    def test_resume_prefers_matching_state_over_alphabetical_languages(self, find):
+        find.return_value = "mock"
+        with tempfile.TemporaryDirectory() as d:
+            video = Path(d) / "show.mp4"
+            video.touch()
+            for ext in (".en.srt", ".ja.srt", ".ja.translate_state.json",
+                        ".02.en.translate_state.json", ".02.en.srt"):
+                video.with_suffix(ext).touch()
+            result = self.w._transcribe_stage(video, 1, 1, {**self.base_opts, "skip_completed": True})
+            self.assertEqual(result["source_srt"], video.with_suffix(".ja.srt"))
+            video.with_suffix(".ja.translate_state.json").unlink()
+            video.with_suffix(".mkv").touch()
+            with patch("subtitle_app.pipeline.valid_retry_video", return_value=True):
+                self.assertIsNone(self.w._transcribe_stage(
+                    video, 1, 1, {**self.base_opts, "skip_completed": True, "translate_enabled": False,
+                                  "_completed_paths": {video.resolve()}}))
 
     @patch("subtitle_app.pipeline.find_tool")
     def test_resume_ignores_generated_files_before_real_source(self, mock_find_tool):
@@ -438,6 +456,23 @@ class TestRun(unittest.TestCase):
 
     @patch("subtitle_app.pipeline.translate_stage")
     @patch("subtitle_app.pipeline.find_tool")
+    def test_tool_lookup_is_shared_only_within_one_batch(self, find, translate):
+        with tempfile.TemporaryDirectory() as d:
+            inputs = [Path(d) / f"clip{i}.srt" for i in range(4)]
+            for path in inputs:
+                path.touch()
+            opts = self._make_opts(1)
+            for tool, expected in ((None, 4), ("new-tool.exe", 2)):
+                find.reset_mock()
+                translate.reset_mock()
+                find.return_value = tool
+                self.w._run(inputs, opts)
+                self.assertEqual(find.call_count, expected)
+                self.assertEqual([call.args[0]["_ffmpeg"] for call in translate.call_args_list],
+                                 [tool] * len(inputs))
+
+    @patch("subtitle_app.pipeline.translate_stage")
+    @patch("subtitle_app.pipeline.find_tool")
     def test_run_parallel_reports_translation_error_after_stream_end(self, mock_find_tool, mock_translate):
         """_STREAM_END 提前结束消费循环时，仍应上报翻译 future 的异常"""
         mock_find_tool.return_value = None
@@ -616,10 +651,10 @@ class TestRun(unittest.TestCase):
             [Path("/d/a.mp4"), Path("/d/a.srt")]), [])
 
     @patch("subtitle_app.pipeline.translate_stage")
-    @patch("subtitle_app.local_service.shutdown_service", return_value=(True, "Hy-MT2 已卸下"))
+    @patch("subtitle_app.local_service.shutdown_service", return_value=(True, "Hy-MT3 已卸下"))
     @patch("subtitle_app.pipeline.find_tool", return_value="fake")
     def test_run_staged_releases_whisper_and_forces_auto_embed(self, _tools, mock_shutdown, mock_translate):
-        """阶段批量：转写后释放 Whisper 显存；转写前清理本地 Hy-MT2；
+        """阶段批量：转写后释放 Whisper 显存；转写前清理本地 Hy-MT3；
         阶段 2 顺序执行，pause_before_embed 逐文件生效；
         服务关闭失败时发 WARNING 提示"""
         mock_translate.return_value = None

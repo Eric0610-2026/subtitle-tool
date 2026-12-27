@@ -58,6 +58,16 @@ def _listening_pids(host: str, port: int) -> set:
     return pids
 
 
+def listener_absent(host: str, port: int) -> bool:
+    """仅在 Windows 监听表明确为空时省去连接等待，查询失败仍需实际探测。"""
+    if os.name != "nt":
+        return False
+    try:
+        return not _listening_pids(host, port)
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 class _ServiceProcess:
     def __init__(self, pid: int, *, read_only=False):
         self.pid = pid
@@ -213,18 +223,18 @@ def stop_external_service(host: str, port: int, server: Path, models_dir: Path) 
             return False, "翻译端口被其它程序占用，未关闭该进程"
         metadata = _process_metadata(pid)
         if not metadata.get("command") or not _is_hy_model(_command_args(metadata["command"]), models_dir):
-            return False, "无法确认该服务使用 Hy-MT2 模型，未关闭该进程"
+            return False, "无法确认该服务使用 Hy-MT3 模型，未关闭该进程"
         if process.creation_ticks() // 10 != int(metadata["created"]) // 10:
             return False, "服务进程身份已变化，请刷新后重试"
         if _listening_pids(host, port) != {pid}:
             return False, "翻译端口对应的进程已变化，请刷新后重试"
         if not process.terminate():
-            return False, "Hy-MT2 服务进程仍在运行，请重试卸下"
+            return False, "Hy-MT3 服务进程仍在运行，请重试卸下"
         if _listening_pids(host, port):
             return False, "原服务已关闭，但翻译端口被新的进程占用"
-        return True, "Hy-MT2 已卸下"
+        return True, "Hy-MT3 已卸下"
     except Exception as exc:
-        return False, f"关闭 Hy-MT2 失败：{exc}"
+        return False, f"关闭 Hy-MT3 失败：{exc}"
     finally:
         if process is not None:
             process.close()

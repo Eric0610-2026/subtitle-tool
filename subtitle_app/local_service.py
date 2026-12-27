@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-本地 Hy-MT2 翻译服务管理：探测连通性 / 自动拉起 llama-server / 等待就绪 / 退出清理。
+本地 Hy-MT3 翻译服务管理：探测连通性 / 自动拉起 llama-server / 等待就绪 / 退出清理。
 
 背景：本地翻译走本机 llama-server（OpenAI 兼容，http://127.0.0.1:8188）。
 本模块让「在应用里选本地模式翻译」时能自动启动服务，而无需手动双击
@@ -10,7 +10,7 @@ start-local-model.bat。启动参数与 start-local-model.bat 保持一致。
 关键点：
 - 幂等：同一进程内只有第一个调用者负责拉起服务，其余并发调用等待就绪即返回。
 - 生命周期：翻译时按需启动；手动卸下、转写前及应用退出通过 shutdown_service
-  关闭本会话服务或经身份核实的外部 Hy-MT2 服务。
+  关闭本会话服务或经身份核实的外部 Hy-MT3 服务。
 - 失败可诊断：llama-server 的 stdout/stderr 落盘 cache/.llama-server.log，
   进程异常退出时读取日志尾部附在错误信息里（如端口被 Windows 预留导致 bind 失败）。
 """
@@ -24,13 +24,15 @@ from collections import deque
 from pathlib import Path
 from typing import Optional, Tuple
 
+from .windows_service import listener_absent
+
 logger = logging.getLogger(__name__)
 
 # 不用 8080：该端口常被 Windows（Hyper-V/WSL）的动态端口预留占走，
 # 导致 llama-server 无法绑定、启动即退出（见 _startup_diagnosis 的 netsh 提示）。
 _PORT = 8188
 _HOST = "127.0.0.1"          # 强制 IPv4 回环，翻译端点只可能是本机
-_LOCAL_MODEL = "hy-mt2"      # llama-server 单模型名，仅用于缓存键与请求体
+_LOCAL_MODEL = "hy-mt3"      # llama-server 单模型名，仅用于缓存键与请求体
 _READY_TIMEOUT = 120.0        # 模型加载最长等待（秒）
 _POLL_INTERVAL = 0.4
 _PROGRESS_INTERVAL = 15.0     # 等待期间向前端反馈进度的间隔（秒）
@@ -38,7 +40,7 @@ _PROGRESS_INTERVAL = 15.0     # 等待期间向前端反馈进度的间隔（秒
 _lock = threading.Lock()
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _SERVER = _PROJECT_ROOT / "tools" / "llama-cpp" / "llama-server.exe"
-_MODELS_DIR = _PROJECT_ROOT / "models" / "hy-mt2"
+_MODELS_DIR = _PROJECT_ROOT / "models" / "hy-mt3"
 _SERVER_LOG = _PROJECT_ROOT / "cache" / ".llama-server.log"
 
 _owned_proc: Optional[subprocess.Popen] = None   # 本进程拉起的 llama-server
@@ -82,6 +84,8 @@ def trusted_service() -> bool:
 
 def _probe(timeout: float = 0.8) -> bool:
     """探测 127.0.0.1 上本地翻译服务的 /health 是否就绪（与应用翻译 URL 一致）"""
+    if listener_absent(_HOST, _PORT):
+        return False
     url = f"http://{_HOST}:{_PORT}/health"
     try:
         req = urllib.request.Request(url, method="GET")
@@ -94,6 +98,8 @@ def _probe(timeout: float = 0.8) -> bool:
 def _port_listening(timeout: float = 0.6) -> bool:
     """端口是否已被监听（不论是谁）——用于识别「端口被非翻译服务占用」"""
     import socket
+    if listener_absent(_HOST, _PORT):
+        return False
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(timeout)
     try:
@@ -201,7 +207,7 @@ def ensure_running(timeout: float = _READY_TIMEOUT,
                 return False, f"找不到服务程序：{_SERVER}", False
             model = _find_model()
             if model is None:
-                return False, "未找到本地模型（models\\hy-mt2 下缺少 .gguf）", False
+                return False, "未找到本地模型（models\\hy-mt3 下缺少 .gguf）", False
             try:
                 proc = _launch_owned(model)
             except Exception as e:
@@ -306,11 +312,11 @@ def shutdown_owned() -> bool:
 
 
 def shutdown_service() -> Tuple[bool, str]:
-    """统一卸下本地 Hy-MT2，包括从其它入口启动且身份可确认的服务。"""
+    """统一卸下本地 Hy-MT3，包括从其它入口启动且身份可确认的服务。"""
     if not shutdown_owned():
-        return False, "Hy-MT2 服务进程仍在运行，请查看日志并重试卸下"
+        return False, "Hy-MT3 服务进程仍在运行，请查看日志并重试卸下"
     if not _port_listening(timeout=0.2):
-        return True, "Hy-MT2 已卸下"
+        return True, "Hy-MT3 已卸下"
     from .windows_service import stop_external_service
     ok, detail = stop_external_service(_HOST, _PORT, _SERVER, _MODELS_DIR)
     if not ok:

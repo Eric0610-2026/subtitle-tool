@@ -18,7 +18,7 @@ from .checkpoints import CheckpointJournal, replay_transcript
 from .config import cfg
 from .srt_utils import (
     make_post_mapper, safe_stem, fmt_duration, seconds_to_srt_time,
-    SubtitleBlock, sanitize_blocks, parse_srt, save_subtitle, split_sentences,
+    SubtitleBlock, sanitize_blocks, parse_srt, atomic_write_text, split_sentences,
     PREVIEW_BLOCK_LIMIT, collapse_repeated_letters,
 )
 
@@ -562,7 +562,8 @@ class Transcriber:
                 if checkpoint and checkpoint():
                     raise RuntimeError("用户停止")
                 finished = _finalize_transcript(blocks)
-                Transcriber._write_partial_srt(source_srt, finished)
+                # 开始转写后才出现的同名字幕可能是用户手工保存的，不能当作本次断点覆盖。
+                Transcriber._write_partial_srt(source_srt, finished, replace=False)
                 t_post({"type": "preview", "message": _preview_text(finished)})
                 # ── 转写完成，清理断点文件 ──
                 if journal is not None:
@@ -605,7 +606,7 @@ class Transcriber:
             return 0
 
     @staticmethod
-    def _write_partial_srt(path: Path, blocks: List[SubtitleBlock]) -> None:
+    def _write_partial_srt(path: Path, blocks: List[SubtitleBlock], *, replace: bool = True) -> None:
         """原子写入部分 SRT 文件（用于断点续转），自动过滤空文本条目并重编号"""
         lines = []
         idx = 0
@@ -618,7 +619,7 @@ class Transcriber:
             lines.append(b.timing)
             lines.append(text)
             lines.append("")
-        save_subtitle(path, "\n".join(lines))
+        atomic_write_text(path, "\n".join(lines), replace=replace)
 
     def get_duration(self, video: Path, ffprobe: str) -> float:
         proc = None

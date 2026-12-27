@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """muxer.py 单元测试"""
+import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from subtitle_app.srt_utils import SubtitleBlock
+from subtitle_app.muxer import _MediaInfo
 
 
 class TestSanitizeSrtForMux(unittest.TestCase):
@@ -62,8 +65,58 @@ class TestSanitizeSrtForMux(unittest.TestCase):
             self.assertEqual(cleaned[0].start, 1.0)
             self.assertEqual(cleaned[0].end, 2.0)
 
+    def test_encoding_only_conversion_preserves_manual_formatting(self):
+        from subtitle_app.muxer import _sanitize_srt_for_mux
+
+        content = "17\n00:00:01,000 --> 00:00:04,000\n第一行\n第二行\n"
+        for encoding in ("gbk", "utf-16", "utf-16-be", "utf-32"):
+            with self.subTest(encoding=encoding), tempfile.TemporaryDirectory() as d:
+                source = Path(d) / "手工.srt"
+                original = content.encode(encoding)
+                source.write_bytes(original)
+                converted = _sanitize_srt_for_mux(source)
+                self.assertNotEqual(source, converted)
+                self.assertEqual(converted.read_text(encoding="utf-8"), content)
+                self.assertEqual(source.read_bytes(), original)
+
 
 class TestEmbedTemporaryCleanup(unittest.TestCase):
+    def test_concurrent_output_is_preserved_and_stopped_or_short_output_is_discarded(self):
+        from subtitle_app import muxer
+
+        for mode in ("cancel", "cancel_after_probe", "short", "crash", "unverified", "success"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                video, sub, target = (root / f"clip.{ext}" for ext in ("mp4", "srt", "mkv"))
+                video.write_bytes(b"source")
+                sub.write_text("1\n00:00:00,000 --> 00:00:01,000\nHello\n", encoding="utf-8")
+                stopped = False
+
+                def run(cmd, *args):
+                    nonlocal stopped
+                    self.assertNotEqual(Path(cmd[-1]), target)
+                    self.assertFalse(target.exists())
+                    target.write_bytes(b"other process")
+                    Path(cmd[-1]).write_bytes(b"x" * (32 if mode == "short" else 2048))
+                    if mode == "crash":
+                        raise OSError("write failed")
+                    stopped = mode == "cancel"
+                    return MagicMock(returncode=0), "", ""
+
+                def verify(*args):
+                    nonlocal stopped
+                    stopped = mode == "cancel_after_probe"
+                    return mode != "unverified", "verified"
+
+                with patch.object(muxer, "_run_ffmpeg", side_effect=run), \
+                        patch.object(muxer, "_verify_duration", side_effect=verify):
+                    output, trusted = muxer.embed_subtitles_to_video(
+                        video, sub, "mock", [].append, stop_check=lambda: stopped, keep_unverified=False)
+                self.assertEqual(target.read_bytes(), b"other process")
+                self.assertEqual(trusted, mode == "success")
+                self.assertEqual(output, root / "clip_subbed.mkv" if trusted else None)
+                self.assertCountEqual(root.iterdir(), [video, sub, target] + ([output] if trusted else []))
+
     def test_temporary_files_removed_on_success_fallback_timeout_and_error(self):
         from subtitle_app import muxer
 
@@ -122,66 +175,50 @@ class TestFindSiblingProbe(unittest.TestCase):
             self.assertIsNone(_find_sibling_probe(str(solo / "ffmpeg2.exe")))
 
 
-class TestCountExistingSubStreams(unittest.TestCase):
-    """_count_existing_sub_streams"""
+class TestProbeMedia(unittest.TestCase):
+    @patch("subtitle_app.muxer.subprocess.run")
+    def test_collects_streams_and_validates_duration(self, run):
+        from subtitle_app.muxer import _probe_media
+
+        path = Path("test.mp4")
+        self.assertIsNone(_probe_media(path, None))
+        run.assert_not_called()
+        streams = [{"codec_type": kind} for kind in ("video", "audio", "audio", "subtitle", "subtitle", "subtitle")]
+        for value in ("123.456", None, "N/A", "nan", "inf", "-inf", "0", "-1"):
+            with self.subTest(duration=value):
+                data = {"streams": streams, "format": {"duration": value}}
+                run.return_value = MagicMock(returncode=0, stdout=json.dumps(data))
+                info = _probe_media(path, "ffprobe.exe")
+                self.assertEqual((info.videos, info.audios, len(info.subtitles)), (1, 2, 3))
+                self.assertEqual(info.duration, 123.456 if value == "123.456" else None)
+        run.return_value = MagicMock(returncode=1, stdout="{}")
+        self.assertIsNone(_probe_media(Path("nonexistent.mp4"), "ffprobe.exe"))
+        for exc in (FileNotFoundError(), subprocess.TimeoutExpired("ffprobe", 30)):
+            run.side_effect = exc
+            self.assertIsNone(_probe_media(path, "ffprobe.exe"))
 
     @patch("subtitle_app.muxer.subprocess.run")
-    def test_counts_streams(self, mock_run):
-        from subtitle_app.muxer import _count_existing_sub_streams
-        # 正常计数
-        mock_run.return_value = MagicMock(returncode=0, stdout="0\n1\n2\n")
-        self.assertEqual(
-            _count_existing_sub_streams(Path("test.mp4"), "ffprobe.exe"), 3)
-        # 无 ffprobe → 0 且不调用
-        mock_run.reset_mock()
-        self.assertEqual(
-            _count_existing_sub_streams(Path("test.mp4"), None), 0)
-        mock_run.assert_not_called()
-        # 调用异常 → 0
-        mock_run.side_effect = FileNotFoundError
-        self.assertEqual(
-            _count_existing_sub_streams(Path("test.mp4"), "ffprobe.exe"), 0)
+    def test_unknown_streams_never_count_as_subtitle_free(self, run):
+        from subtitle_app.muxer import convert_to_mp4
 
-
-class TestProbeDuration(unittest.TestCase):
-    """_probe_duration"""
-
-    @patch("subtitle_app.muxer.subprocess.run")
-    def test_probes_duration(self, mock_run):
-        with tempfile.TemporaryDirectory() as d:
-            p = Path(d) / "test.mp4"
-            p.write_text("dummy")
-            from subtitle_app.muxer import _probe_duration
-            # 正常返回 Duration
-            mock_run.return_value = MagicMock(returncode=0, stdout="123.456\n")
-            self.assertAlmostEqual(_probe_duration(p, "ffprobe.exe"), 123.456)
-            # 无 ffprobe → None 且不调用
-            mock_run.reset_mock()
-            self.assertIsNone(_probe_duration(p, None))
-            mock_run.assert_not_called()
-            # N/A 输出 → None
-            mock_run.return_value = MagicMock(returncode=0, stdout="N/A\n")
-            self.assertIsNone(_probe_duration(p, "ffprobe.exe"))
-            # 非有限数与非正时长不能成为删除源视频的依据。
-            for value in ("nan", "inf", "-inf", "0", "-1"):
-                with self.subTest(duration=value):
-                    mock_run.return_value = MagicMock(returncode=0, stdout=value)
-                    self.assertIsNone(_probe_duration(p, "ffprobe.exe"))
-            # 不存在文件 → None
-            mock_run.reset_mock()
-            self.assertIsNone(_probe_duration(Path("nonexistent.mp4"), "ffprobe.exe"))
-            # 调用异常 → None
-            mock_run.side_effect = FileNotFoundError
-            self.assertIsNone(_probe_duration(p, "ffprobe.exe"))
+        with tempfile.TemporaryDirectory() as directory, patch("subtitle_app.muxer._run_ffmpeg") as ffmpeg:
+            video = Path(directory) / "test.mp4"
+            video.write_bytes(b"original")
+            for result in ("", "{}", "[]", '{"streams":null}', '{"streams":[{}]}', '{"streams":[]}'):
+                with self.subTest(response=result), patch("subtitle_app.muxer._resolve_probe", return_value="probe"):
+                    run.return_value = MagicMock(returncode=0, stdout=result)
+                    self.assertEqual(convert_to_mp4(video, "mock", [].append), (None, False))
+                    self.assertEqual(video.read_bytes(), b"original")
+            ffmpeg.assert_not_called()
 
 
 class TestVerifyDuration(unittest.TestCase):
     """_verify_duration"""
 
     def setUp(self):
-        self._probe_patcher = patch("subtitle_app.muxer._probe_duration")
+        self._probe_patcher = patch("subtitle_app.muxer._probe_media")
         self.mock_probe = self._probe_patcher.start()
-        self._sibling_patcher = patch("subtitle_app.muxer._find_sibling_probe")
+        self._sibling_patcher = patch("subtitle_app.muxer._resolve_probe")
         self.mock_sibling = self._sibling_patcher.start()
         self.mock_sibling.return_value = "ffprobe.exe"
 
@@ -189,34 +226,49 @@ class TestVerifyDuration(unittest.TestCase):
         self._probe_patcher.stop()
         self._sibling_patcher.stop()
 
+    def test_equal_duration_still_requires_video_audio_and_expected_subtitle_tracks(self):
+        from subtitle_app.muxer import _verify_duration
+        original = _MediaInfo(18.0, 1, 2, [])
+        srt = [{"codec_name": "subrip"}]
+        for ext, videos, audios, subtitles, valid in (
+                ("mkv", 0, 2, srt, False), ("mkv", 1, 1, srt, False),
+                ("mkv", 1, 2, [], False), ("mkv", 1, 2, [{"codec_name": "ass"}], False),
+                ("mkv", 1, 2, srt, True), ("mp4", 1, 2, srt, False), ("mp4", 1, 2, [], True)):
+            with self.subTest(ext=ext, videos=videos, audios=audios, subtitles=subtitles):
+                self.mock_probe.side_effect = [original, _MediaInfo(18.0, videos, audios, subtitles)]
+                self.assertEqual(_verify_duration(Path("in.ts"), Path(f"out.{ext}"), "mock")[0], valid)
+
     def test_verify_duration_cases(self):
         """时长验证各分支：通过/偏低/短视频跳过/无 ffprobe/缺时长"""
         from subtitle_app.muxer import _verify_duration
+        def media_pair(src, out):
+            return [_MediaInfo(src, 1, 1, []), _MediaInfo(out, 1, 1, [{"codec_name": "subrip"}])]
+
         # 98% 会丢失 2s：旧比例阈值允许通过，新规则必须保留源文件。
-        self.mock_probe.side_effect = [100.0, 98.0]
+        self.mock_probe.side_effect = media_pair(100.0, 98.0)
         passed, msg = _verify_duration(Path("test.mp4"), Path("test.mkv"),
                                        "ffmpeg.exe")
         self.assertFalse(passed)
         self.assertIn("98%", msg)
         # 偏低（50% < 95%）
-        self.mock_probe.side_effect = [100.0, 50.0]
+        self.mock_probe.side_effect = media_pair(100.0, 50.0)
         passed, msg = _verify_duration(Path("test.mp4"), Path("test.mkv"),
                                        "ffmpeg.exe")
         self.assertFalse(passed)
         self.assertIn("50%", msg)
         # 短视频（< 10s）完整输出仍通过
-        self.mock_probe.side_effect = [5.0, 5.0]
+        self.mock_probe.side_effect = media_pair(5.0, 5.0)
         passed, msg = _verify_duration(Path("test.mp4"), Path("test.mkv"),
                                        "ffmpeg.exe")
         self.assertTrue(passed)
         # 回归：短源严重截断（8s 源只剩 1s）不得通过——旧逻辑直接跳过验证，
         # 残缺 MKV 被判"可信"导致原视频被删
-        self.mock_probe.side_effect = [8.0, 1.0]
+        self.mock_probe.side_effect = media_pair(8.0, 1.0)
         passed, msg = _verify_duration(Path("test.mp4"), Path("test.mkv"),
                                        "ffmpeg.exe")
         self.assertFalse(passed)
         # 短源丢失半秒也必须保留源文件。
-        self.mock_probe.side_effect = [8.0, 7.5]
+        self.mock_probe.side_effect = media_pair(8.0, 7.5)
         passed, msg = _verify_duration(Path("test.mp4"), Path("test.mkv"),
                                        "ffmpeg.exe")
         self.assertFalse(passed)
@@ -227,7 +279,7 @@ class TestVerifyDuration(unittest.TestCase):
         self.assertFalse(passed)
         self.mock_sibling.return_value = "ffprobe.exe"
         # 缺时长（None）→ 失败
-        self.mock_probe.side_effect = [None, 50.0]
+        self.mock_probe.side_effect = media_pair(None, 50.0)
         passed, msg = _verify_duration(Path("test.mp4"), Path("test.mkv"),
                                        "ffmpeg.exe")
         self.assertFalse(passed)
@@ -330,7 +382,7 @@ class TestProbeFirstSubStream(unittest.TestCase):
         # 正常返回
         mock_run.return_value = MagicMock(
             returncode=0,
-            stdout='{"streams": [{"index": 1, "codec_name": "subrip", '
+            stdout='{"streams": [{"index": 1, "codec_type": "subtitle", "codec_name": "subrip", '
                    '"tags": {"language": "eng"}}]}')
         info = _probe_first_sub_stream("ffprobe.exe", Path("test.mkv"))
         self.assertEqual(info["index"], 1)
@@ -348,7 +400,7 @@ class TestExtractEmbeddedSubtitle(unittest.TestCase):
     """extract_embedded_subtitle"""
 
     def setUp(self):
-        self._sibling_patcher = patch("subtitle_app.muxer._find_sibling_probe")
+        self._sibling_patcher = patch("subtitle_app.muxer._resolve_probe")
         self.mock_sibling = self._sibling_patcher.start()
         self.mock_sibling.return_value = "ffprobe.exe"
         self._probe_patcher = patch("subtitle_app.muxer._probe_first_sub_stream")
@@ -617,7 +669,7 @@ class TestConvertToMp4(unittest.TestCase):
             v = Path(d) / "movie.mp4"
             v.write_bytes(b"original")
             from subtitle_app.muxer import convert_to_mp4
-            with patch("subtitle_app.muxer._count_existing_sub_streams", return_value=0), \
+            with patch("subtitle_app.muxer._probe_media", return_value=_MediaInfo(10, 1, 1, [])), \
                  patch("subtitle_app.muxer._run_ffmpeg") as mock_run:
                 posts = []
                 mp4, trustworthy = convert_to_mp4(v, "ffmpeg.exe", posts.append)
@@ -630,7 +682,7 @@ class TestConvertToMp4(unittest.TestCase):
             v = Path(d) / "movie.mp4"
             v.write_bytes(b"original")
             from subtitle_app.muxer import convert_to_mp4
-            with patch("subtitle_app.muxer._count_existing_sub_streams", return_value=1), \
+            with patch("subtitle_app.muxer._probe_media", return_value=_MediaInfo(10, 1, 1, [{}])), \
                  patch("subtitle_app.muxer._run_ffmpeg", side_effect=self._mock_success) as mock_run, \
                  patch("subtitle_app.muxer._verify_duration", return_value=(True, "ok")) as mock_verify:
                 posts = []
@@ -650,7 +702,7 @@ class TestConvertToMp4(unittest.TestCase):
             v = Path(d) / "movie.mp4"
             v.write_bytes(b"original")
             from subtitle_app.muxer import convert_to_mp4
-            with patch("subtitle_app.muxer._count_existing_sub_streams", return_value=1), \
+            with patch("subtitle_app.muxer._probe_media", return_value=_MediaInfo(10, 1, 1, [{}])), \
                  patch("subtitle_app.muxer._run_ffmpeg", side_effect=self._mock_failure):
                 posts = []
                 mp4, trustworthy = convert_to_mp4(v, "ffmpeg.exe", posts.append)
@@ -686,6 +738,32 @@ class TestConvertToMp4(unittest.TestCase):
             self.assertFalse(trustworthy)
             self.assertEqual(output.read_bytes(), content)
             self.assertCountEqual(Path(directory).iterdir(), [video, output])
+
+    def test_in_place_strip_needs_both_original_and_extracted_subtitle(self):
+        from subtitle_app import muxer
+        from subtitle_app.srt_utils import file_stamp
+
+        for changed in ("source", "subtitle"):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as d:
+                video = self._video(d, "clip.mp4")
+                sub = video.with_suffix(".srt")
+                sub.write_bytes(b"extracted")
+                required = {video: file_stamp(video), sub: file_stamp(sub)}
+
+                def verify(*args, **kwargs):
+                    if changed == "subtitle":
+                        sub.unlink()
+                    else:
+                        video.write_bytes(b"replacement")
+                    return True, "ok"
+
+                with patch.object(muxer, "_probe_media", return_value=_MediaInfo(12, 1, 1, [{}])), \
+                        patch.object(muxer, "_run_ffmpeg", side_effect=self._mock_success), \
+                        patch.object(muxer, "_verify_duration", side_effect=verify):
+                    self.assertEqual(muxer.convert_to_mp4(video, "mock", [].append, required=required),
+                                     (None, False))
+                self.assertEqual(video.read_bytes(), b"replacement" if changed == "source" else b"dummy")
+                self.assertFalse(list(video.parent.glob("*.tmp.mp4")))
 
 if __name__ == "__main__":
     unittest.main()

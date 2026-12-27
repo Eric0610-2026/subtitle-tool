@@ -16,7 +16,7 @@ class ExternalServiceTest(unittest.TestCase):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.server = Path("F:/test project/tools/llama-server.exe")
-        self.models = Path("F:/test project/models/hy-mt2")
+        self.models = Path("F:/test project/models/hy-mt3")
         self.proc = Mock()
         self.proc.image_path.return_value = self.server
         self.proc.creation_ticks.return_value = 1234567890
@@ -59,7 +59,7 @@ class ExternalServiceTest(unittest.TestCase):
     def test_unverified_model_or_command_is_not_stopped(self):
         for arguments in (["server"], ["server", "-m", "relative/model.gguf"],
                           ["server", "-m", "F:/other/unrelated.gguf"],
-                          ["server", "-m", "F:/other/not-hy-mt2.gguf"]):
+                          ["server", "-m", "F:/other/not-hy-mt3.gguf"]):
             with self.subTest(arguments=arguments):
                 self.pids.side_effect = [{42}]
                 self.arguments.return_value = arguments
@@ -126,7 +126,7 @@ class UnifiedShutdownTest(unittest.TestCase):
         stop.assert_not_called()
 
     def test_external_service_result_and_identity_inputs_are_preserved(self):
-        for result in ((True, "Hy-MT2 已卸下"), (False, "权限不足")):
+        for result in ((True, "Hy-MT3 已卸下"), (False, "权限不足")):
             with self.subTest(result=result), \
                     patch.object(local_service, "shutdown_owned", return_value=True), \
                     patch.object(local_service, "_port_listening", return_value=True), \

@@ -194,6 +194,55 @@ class TestEmbedCancellation(unittest.TestCase):
         self.assertEqual(existing.read_text(), "existing")
         self.assertTrue(self.media.exists())
 
+    def test_skip_embeds_nothing_but_publishes_edits_and_refreshes_preview(self):
+        edited = "1\n00:00:01,000 --> 00:00:02,000\nEdited.\n"
+
+        def post(event):
+            self.posts.append(event)
+            if event["type"] == "pause_before_embed":
+                event["response"].action = "skip"
+                event["response"].modified_text = edited
+                event["response"].event.set()
+
+        with patch("subtitle_app.translator.embed_subtitles_to_video") as embed:
+            self.run_translation(post)
+        embed.assert_not_called()
+        self.assertEqual((self.root / "movie.srt").read_text(encoding="utf-8"), edited)
+        self.assertEqual([e["message"] for e in self.posts if e["type"] == "preview"][-1], edited)
+        self.assertTrue(self.media.exists())
+
+    def test_changed_inputs_and_disappearing_mkv_prevent_cleanup_and_completion(self):
+        for mode in ("subtitle", "media", "output", "cleanup"):
+            with self.subTest(mode=mode):
+                self.opts["pause_before_embed"] = False
+                self.posts.clear()
+                mkv = self.root / "movie.mkv"
+                mkv.write_bytes(b"verified output")
+
+                def post(event):
+                    self.posts.append(event)
+                    if mode == "subtitle" and event["type"] == "preview":
+                        self.source.write_bytes(b"new edited subtitle")
+                    if event["type"] == "output_path":
+                        if mode == "media":
+                            self.media.write_bytes(b"new original")
+                        if mode == "output":
+                            mkv.unlink()
+                    if mode == "cleanup" and "翻译临时字幕已删除" in event.get("message", ""):
+                        mkv.write_bytes(b"replaced")
+
+                with patch("subtitle_app.translator.embed_subtitles_to_video", return_value=(mkv, True)), \
+                        self.assertRaisesRegex((RuntimeError, OSError), "停止清理"):
+                    self.run_translation(post)
+                self.assertTrue(self.media.exists())
+                self.assertTrue(self.source.exists())
+                self.assertFalse(any(e["type"] == "file_completed" for e in self.posts))
+                if mode == "subtitle":
+                    self.assertEqual(self.source.read_bytes(), b"new edited subtitle")
+                    _make_srt(self.source)
+                if mode == "media":
+                    self.assertEqual(self.media.read_bytes(), b"new original")
+
     def test_subtitle_input_embeds_only_with_verified_output_and_backups(self):
         from subtitle_app.translator import translate_only
         from subtitle_app.srt_utils import IGNORE_FILE, load_json
@@ -401,7 +450,7 @@ class TestTranslateOnlyWithTranslation(unittest.TestCase):
                     key = sentence_cache_key("Alice", local_model_name(), False)
                     save_json(root / "cache/.subtitle_translation_cache.json", {key: "爱丽丝"})
                 elif mode == "checkpoint":
-                    save_json(state, {"target_lang": "zh", "originals": {"0": "Alice"},
+                    save_json(state, {"model": "hy-mt3", "target_lang": "zh", "originals": {"0": "Alice"},
                                       "done": {"0": "爱丽丝"}})
                 else:
                     opts["name_glossaries"] = {"zh": {"Alice": "爱丽丝"}}
@@ -422,7 +471,7 @@ class TestTranslateOnlyWithTranslation(unittest.TestCase):
 
         source = _make_srt(self.d / "test.en.srt")
         state = self.d / "test.en.translate_state.json"
-        save_json(state, {"target_lang": "zh",
+        save_json(state, {"model": "hy-mt3", "target_lang": "zh",
                           "originals": {"0": "Hello world", "1": "This is a test"},
                           "done": {"0": "你好，世界"}})
         journal = CheckpointJournal(state)
@@ -495,10 +544,10 @@ class TestTranslateOnlyWithTranslation(unittest.TestCase):
                         "translation_only": translation_only, "_bump_translated": bump}
 
                 def translate(client, blocks, source_lang, is_bilingual, state_path,
-                              stop_check=None, fallback_indexes=None, on_preview=None):
+                              stop_check=None, fallback_indexes=None, on_preview=None, sentence_pairs=None):
                     from subtitle_app.srt_utils import save_json
                     save_json(state_path, {
-                        "target_lang": "zh", "name_glossary": "",
+                        "model": "hy-mt3", "target_lang": "zh", "name_glossary": "",
                         "done": {"0": "你好"}, "originals": {"0": "Hello", "1": "World"},
                     })
                     raise IncompleteTranslation(["你好", "World"], 1)
@@ -664,6 +713,44 @@ class TestTranslateOnlyWithTranslation(unittest.TestCase):
         for block in subtitles:
             self.assertEqual(len(block.text.splitlines()), 2)
             self.assertTrue(all(len(line) <= 25 for line in block.text.splitlines()))
+
+    def test_sentence_alignment_survives_filtered_rows_cache_and_resume(self):
+        from subtitle_app.srt_utils import parse_srt, parse_srt_text, save_json
+        from subtitle_app.translator import translate_only
+
+        sentences = ["Please remember to bring your notebook.", "Our train leaves at nine in the morning."]
+        # 第二句译文故意没有句号，验证切分依赖真实翻译单元。
+        translations = ["请记得带上你的笔记本。", "我们的火车上午九点出发"]
+        opts = {"work_dir": str(self.d), "language": "en"}
+        for mode in ("new", "cache", "resume"):
+            with self.subTest(mode=mode):
+                source = self.d / f"{mode}.en.srt"
+                source.write_text("1\n00:00:00,000 --> 00:00:01,000\n已有中文\n\n"
+                                  "2\n00:00:01,000 --> 00:00:07,000\n" + " ".join(sentences), encoding="utf-8")
+                if mode == "resume":
+                    opts["work_dir"] = str(self.d / "empty")
+                    save_json(source.with_suffix(".translate_state.json"), {
+                        "model": "hy-mt3", "target_lang": "zh", "originals": dict(enumerate(sentences)),
+                        "done": dict(enumerate(translations))})
+                events = []
+                with patch("subtitle_app.translator.ensure_running", return_value=(True, "", False)) as load, \
+                        patch("subtitle_app.translation.TranslationClient._translate_batch",
+                              return_value=[{"zh": t} for t in translations]) as batch:
+                    translate_only(source, self.d, self.d / f"{mode}.wav", 1, 1, opts, events.append)
+                self.assertEqual(load.call_count, int(mode == "new"))
+                self.assertEqual(batch.call_count, int(mode == "new"))
+                output = parse_srt(self.d / f"{mode}.srt")
+                preview = next(e for e in events if e["type"] == "preview")
+                self.assertEqual(output, parse_srt_text(preview["message"]))
+                self.assertEqual(output[0].text, "已有中文")
+                self.assertEqual(len(output), 5)
+                for i, (src, dst) in enumerate(zip(sentences, translations)):
+                    rows = output[1 + 2 * i:3 + 2 * i]
+                    self.assertEqual(" ".join(row.text.splitlines()[0] for row in rows), src)
+                    self.assertEqual("".join(row.text.splitlines()[1] for row in rows), dst)
+                self.assertEqual(output[1].start, 1)
+                self.assertEqual(output[-1].end, 7)
+                self.assertTrue(all(a.end == b.start for a, b in zip(output, output[1:])))
 
     def test_batch_size_mode_defaults(self):
         """批大小默认读 cfg.translation.batch_size；显式传入时覆盖"""

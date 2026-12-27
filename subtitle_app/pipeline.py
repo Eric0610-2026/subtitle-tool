@@ -18,7 +18,7 @@ from typing import Callable, List, Optional, Tuple
 
 from .srt_utils import (
     VIDEO_EXTS, AUDIO_EXTS, SUB_EXTS, safe_stem,
-    find_existing_subtitle, find_tool,
+    file_stamp, find_existing_subtitle, find_tool,
     IGNORE_FILE, is_source_subtitle_stem, parse_srt,
 )
 from .checkpoints import CheckpointJournal
@@ -109,14 +109,6 @@ def _verified_retry_output(item: Path, final_srt: Path, opts: dict,
     except (OSError, ValueError, RuntimeError) as error:
         logger.warning("无法验证已有输出 %s: %s", done_marker, error)
         return None
-
-
-def _find_resume_subtitle(final_srt: Path) -> Optional[Path]:
-    """选择原文字幕，排除最终输出及指向它的链接。"""
-    target = final_srt.resolve()
-    return min((path for path in final_srt.parent.glob("*.srt")
-                if is_source_subtitle_stem(path.stem, final_srt.stem)
-                and path.resolve() != target), default=None)
 
 
 class SubtitleWorker:
@@ -300,6 +292,8 @@ class SubtitleWorker:
         def prepare_whisper() -> None:
             self._prepare_transcribe_phase(opts, post)
 
+        # 工作目录在一批内固定。下批重新查找，避免一直沿用旧 PATH 或缺失结果。
+        locate_tool = cache(find_tool)
         post({"type": "log", "message": f"阶段 1/2：开始转写 {total} 个文件（GPU 用于语音识别）…", "level": "INFO"})
         results: List[dict] = []
         transcribe_failures: List[str] = []
@@ -308,7 +302,7 @@ class SubtitleWorker:
                 break
             post({"type": "file_started", "path": str(item)})
             try:
-                result = self._transcribe_stage(item, idx, total, opts, prepare_whisper)
+                result = self._transcribe_stage(item, idx, total, opts, prepare_whisper, locate_tool)
             except Exception as e:
                 if self.stop_requested:
                     break
@@ -389,26 +383,28 @@ class SubtitleWorker:
             post({"type": "done", "message": "所有任务处理完成！"})
 
     def _prepare_transcribe_phase(self, opts: dict, post: Callable) -> None:
-        """确需转写时关闭本地 Hy-MT2，包括经身份核实的外部服务，为 Whisper 腾显存。"""
+        """确需转写时关闭本地 Hy-MT3，包括经身份核实的外部服务，为 Whisper 腾显存。"""
         try:
             from .local_service import shutdown_service
             ok, detail = shutdown_service()
             if not ok:
-                post({"type": "log", "message": "转写前关闭 Hy-MT2 失败：" + detail,
+                post({"type": "log", "message": "转写前关闭 Hy-MT3 失败：" + detail,
                       "level": "WARNING"})
         except Exception as e:
             logger.warning("转写前清理本地翻译服务失败: %s", e)
-            post({"type": "log", "message": f"转写前关闭 Hy-MT2 失败：{e}", "level": "WARNING"})
+            post({"type": "log", "message": f"转写前关闭 Hy-MT3 失败：{e}", "level": "WARNING"})
 
     def _transcribe_stage(self, item: Path, idx: int, total: int, opts: dict,
-                          prepare_whisper: Optional[Callable[[], None]] = None) -> Optional[dict]:
+                          prepare_whisper: Optional[Callable[[], None]] = None,
+                          locate_tool: Optional[Callable] = None) -> Optional[dict]:
         """转写阶段：跳过检查 → 音频提取 → Whisper 转写
         返回结果字典供翻译阶段消费，或 None 表示该文件已跳过"""
         post = opts["post"]
         file_post = self._idx_post(post, idx, total)
         work_dir = Path(opts["work_dir"])
-        ffmpeg = find_tool("ffmpeg.exe", work_dir) or find_tool("ffmpeg", work_dir)
-        ffprobe = find_tool("ffprobe.exe", work_dir) or find_tool("ffprobe", work_dir)
+        locate_tool = locate_tool or find_tool
+        ffmpeg = locate_tool("ffmpeg.exe", work_dir) or locate_tool("ffmpeg", work_dir)
+        ffprobe = locate_tool("ffprobe.exe", work_dir) or locate_tool("ffprobe", work_dir)
         language = opts["language"]
         correcting = item in opts.get("_correction_paths", ())
         skip_completed = opts.get("skip_completed", False) and not correcting
@@ -437,9 +433,10 @@ class SubtitleWorker:
         final_srt = output_dir / f"{stem}.srt"
 
         if skip_completed:
-            has_state = any(sf.stem.lower().startswith(stem.lower() + ".")
-                            for sf in output_dir.glob("*.translate_state.json"))
-            done_marker = None if has_state else _verified_retry_output(item, final_srt, opts, ffmpeg, ffprobe)
+            state_stems = {name for file in output_dir.glob("*.translate_state.json")
+                           if is_source_subtitle_stem(name := file.name.lower().removesuffix(".translate_state.json"), stem)
+                           and file.is_file()}
+            done_marker = None if state_stems else _verified_retry_output(item, final_srt, opts, ffmpeg, ffprobe)
             if done_marker is not None:
                 file_post({"type": "log", "message": f"跳过：{item.name} 已完成", "level": "INFO"})
                 file_post({"type": "progress", "percent": 100, "stage": "跳过",
@@ -452,13 +449,13 @@ class SubtitleWorker:
                 file_post({"type": "file_completed", "path": str(item), "skipped": True, "output": str(done_marker)})
                 return None
             src_srt_for_retry: Optional[Path] = None
-            if has_state:
+            if state_stems:
                 file_post({"type": "log", "message": f"发现未完成的翻译状态，准备断点续翻：{item.name}", "level": "INFO"})
                 if is_subtitle:
                     # 字幕文件的"原文字幕"就是输入文件本身
                     src_srt_for_retry = item
                 else:
-                    src_srt_for_retry = _find_resume_subtitle(final_srt)
+                    src_srt_for_retry = find_existing_subtitle(item, resume_stems=state_stems)
                 if src_srt_for_retry:
                     file_post({"type": "file_mode", "needs_transcribe": False, "idx": idx})
                     file_post({"type": "log", "message": f"恢复翻译：使用已有字幕 {src_srt_for_retry.name}", "level": "INFO"})
@@ -472,6 +469,7 @@ class SubtitleWorker:
                         "idx": idx,
                         "total": total,
                         "_ffmpeg": ffmpeg,
+                        "_input_stamp": file_stamp(item) if item.is_file() else None,
                     }
                 else:
                     file_post({"type": "log", "message": "未找到对应的原文字幕文件，重新处理", "level": "INFO"})
@@ -484,6 +482,7 @@ class SubtitleWorker:
             if not item.exists():
                 raise RuntimeError(f"文件不存在: {item}")
 
+        input_stamp = file_stamp(item)
         source_srt: Optional[Path] = None
         detected_lang = language
         if is_video or is_audio:
@@ -526,6 +525,7 @@ class SubtitleWorker:
             "idx": idx,
             "total": total,
             "_ffmpeg": ffmpeg,
+            "_input_stamp": input_stamp,
         }
 
     def _translate_stage(self, result: dict, opts: dict, post: Callable) -> None:

@@ -55,7 +55,7 @@ class _FakeBackend extends Backend {
       case 'model_states':
         return {
           'whisper': {'loaded': true, 'name': 'faster-whisper-large-v3-turbo'},
-          'hy-mt2': {'loaded': true, 'owned': true, 'running': true},
+          'hy-mt3': {'loaded': true, 'owned': true, 'running': true},
         };
       case 'analyze':
         return {
@@ -245,6 +245,7 @@ void main() {
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 100)));
     await tester.pump();
     expect(find.text('Whisper'), findsOneWidget);
+    expect(find.text('Hy-MT3'), findsOneWidget);
     await capture('models-light');
     Navigator.of(tester.element(find.text('刷新状态'))).pop();
     await tester.pump(const Duration(milliseconds: 500));

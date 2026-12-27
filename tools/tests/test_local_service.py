@@ -115,7 +115,25 @@ class LocalServiceTest(unittest.TestCase):
     def tearDown(self):
         _reset_state()
 
-    def test_probe_and_listening_detection(self):
+    def test_empty_listener_table_skips_wait_but_query_failure_falls_back(self):
+        from subtitle_app import windows_service
+        with patch.object(windows_service, "os") as system, \
+                patch.object(windows_service, "_listening_pids") as listeners, \
+                patch.object(local_service.urllib.request, "urlopen") as urlopen, \
+                patch("socket.socket") as socket_factory:
+            system.name = "nt"
+            listeners.return_value = set()
+            self.assertFalse(local_service._probe())
+            self.assertFalse(local_service._port_listening())
+            urlopen.assert_not_called()
+            socket_factory.assert_not_called()
+            listeners.side_effect = OSError("unavailable")
+            self.assertTrue(local_service._port_listening())
+            socket_factory.return_value.connect.assert_called_once_with(
+                (local_service._HOST, local_service._PORT))
+
+    @patch.object(local_service, "listener_absent", return_value=False)
+    def test_probe_and_listening_detection(self, _absent):
         # 模拟响应和连接，不依赖本机端口占用或代理设置。
         with patch.object(local_service.urllib.request, "urlopen") as urlopen, \
                 patch.object(local_service, "trusted_service", return_value=True) as trusted:
@@ -147,10 +165,10 @@ class LocalServiceTest(unittest.TestCase):
         # 有 gguf → 返回第一个（文件名排序后）
         with tempfile.TemporaryDirectory() as d:
             p = Path(d)
-            (p / "Hy-MT2-1.8B-Q8_0.gguf").write_bytes(b"x")
+            (p / "Hy-MT3-1.8B-Q8_0.gguf").write_bytes(b"x")
             (p / "other.gguf").write_bytes(b"y")
             with patch.object(local_service, "_MODELS_DIR", p):
-                self.assertEqual(local_service._find_model().name, "Hy-MT2-1.8B-Q8_0.gguf")
+                self.assertEqual(local_service._find_model().name, "Hy-MT3-1.8B-Q8_0.gguf")
 
     def test_ensure_when_no_server_bin(self):
         with patch.object(local_service, "_SERVER", Path("Z:/__nonexistent__/llama-server.exe")), \

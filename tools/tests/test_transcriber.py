@@ -143,6 +143,15 @@ class TestGetDuration(unittest.TestCase):
 class TestWritePartialSrt(unittest.TestCase):
     """_write_partial_srt"""
 
+    def test_completed_transcript_never_replaces_a_late_sidecar(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "show.en.srt"
+            path.write_text("manual", encoding="utf-8")
+            with self.assertRaises(FileExistsError):
+                Transcriber._write_partial_srt(path, [SubtitleBlock(1, 0, 1, "auto")], replace=False)
+            self.assertEqual(path.read_text(encoding="utf-8"), "manual")
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_writes_atomically_and_skips_empty(self):
         with tempfile.TemporaryDirectory() as d:
             blocks = [

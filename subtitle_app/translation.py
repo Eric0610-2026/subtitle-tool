@@ -23,17 +23,18 @@ from functools import lru_cache
 from itertools import islice, takewhile, zip_longest
 from pathlib import Path
 from threading import Event, Lock
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, TypeVar
 
 from .checkpoints import CheckpointJournal
 from .config import cfg
 from .local_service import local_model_name, translation_endpoint, trusted_service
 from .srt_utils import (
-    PREVIEW_BLOCK_LIMIT, SubtitleBlock, split_sentences, sentence_cache_key,
+    PREVIEW_BLOCK_LIMIT, SentencePairs, SubtitleBlock, split_sentences, sentence_cache_key,
     load_json, save_json, atomic_write_text, is_cjk,
 )
 
 logger = logging.getLogger(__name__)
+_Result = TypeVar("_Result")
 
 # ── 进程级共享翻译缓存 ──
 # 不同文件会创建独立的 TranslationClient，若各自加载/写回同一
@@ -418,6 +419,7 @@ class TranslationClient:
                          translation_concurrency: int = 1,
                          stop_check: Optional[Callable[[], bool]] = None, *,
                          fallback_indexes: Optional[set[int]] = None,
+                         sentence_pairs: Optional[SentencePairs] = None,
                          on_preview: Optional[Callable[[List[str]], None]] = None) -> List[str]:
         self._stop_check = stop_check
         if source_lang.startswith("zh") and self.target_lang.startswith("zh"):
@@ -449,7 +451,7 @@ class TranslationClient:
         publish_preview()
         if not plan.pending:
             # 断点、人名表或缓存已提供全部译文。
-            result_texts = _reassemble_blocks(blocks, flat, sent_trans)
+            result_texts = _reassemble_blocks(blocks, flat, sent_trans, sentence_pairs)
             self.post_ui({
                 "type": "progress", "percent": 100,
                 "stage": "翻译", "detail": f"翻译完成（复用已有译文，共 {len(blocks)} 条）",
@@ -463,7 +465,6 @@ class TranslationClient:
             if self._prepare_service:
                 self._prepare_service()
             self._translate_batches(plan, translation_concurrency, publish_preview)
-            self._repair_missing(plan, publish_preview)
             if stop_check and stop_check():
                 raise TranslationStopped()
         except Exception:
@@ -497,7 +498,7 @@ class TranslationClient:
         })
 
         # 拼回块（允许部分句成功时仍输出已有译文，不再整块丢弃）
-        result_texts = _reassemble_blocks(blocks, flat, sent_trans)
+        result_texts = _reassemble_blocks(blocks, flat, sent_trans, sentence_pairs)
 
         self._save_cache()
         return result_texts
@@ -530,7 +531,8 @@ class TranslationClient:
                 state = {}
             saved_originals = state.get("originals", {})
             done = {}
-            if (state.get("target_lang") == self.target_lang
+            if (state.get("model") == self.model
+                    and state.get("target_lang") == self.target_lang
                     and state.get("name_glossary", "") == self._glossary_fingerprint):
                 done = state.get("done", {})
                 for record in CheckpointJournal(state_path).records():
@@ -616,6 +618,7 @@ class TranslationClient:
             done = _nonempty_done(plan.translated)
             plan.dirty.clear()
         state = {
+            "model": self.model,
             "target_lang": self.target_lang,
             "name_glossary": self._glossary_fingerprint,
             "done": done,
@@ -725,14 +728,18 @@ class TranslationClient:
                         "stage": "翻译", "detail": f"批次 {number}/{total} 完成",
                         "total": len(plan.blocks), "cache": len(self.cache),
                     })
+                # 批次已全部收齐。补翻沿用同一线程池，逐句等待，停止时无需等推理结束。
+                self._repair_missing(plan, publish_preview, executor)
             except Exception:
                 cancelled.set()
+                # 下一轮队列会重置全局停止信号，本文件尚未结束的请求仍须停止重试。
+                self._stop_check = cancelled.is_set
                 for future, _, _ in inflight:
                     future.cancel()
                 raise
 
-    def _wait_for_batch(self, future: concurrent.futures.Future, number: int,
-                        total: int, block_count: int) -> int:
+    def _wait_for_batch(self, future: concurrent.futures.Future[_Result], number: int,
+                        total: int, block_count: int, *, repair: bool = False) -> _Result:
         # 停止检查与进度心跳分开，避免慢请求使停止按钮等待 15 秒。
         timeout = 0.25 if self._stop_check else 15
         next_report = time.monotonic() + 15
@@ -749,14 +756,17 @@ class TranslationClient:
                 if now < next_report:
                     continue
                 next_report = now + 15
+                fraction = (number - 1) / total
                 self.post_ui({
-                    "type": "progress", "percent": (number - 1) / total * 95,
+                    "type": "progress", "percent": 95 + 4 * fraction if repair else fraction * 95,
                     "stage": "翻译",
-                    "detail": f"批次 {number}/{total} 仍在翻译中（本地模型推理中，已完成 {number - 1}/{total} 批）",
+                    "detail": (f"正在补翻第 {number}/{total} 句（本地模型推理中）" if repair else
+                               f"批次 {number}/{total} 仍在翻译中（本地模型推理中，已完成 {number - 1}/{total} 批）"),
                     "total": block_count, "cache": len(self.cache),
                 })
 
-    def _repair_missing(self, plan: _TranslationPlan, publish_preview: Callable[[int], None]) -> None:
+    def _repair_missing(self, plan: _TranslationPlan, publish_preview: Callable[[int], None],
+                        executor: ThreadPoolExecutor) -> None:
         flat, sent_trans = plan.flat, plan.translated
         is_bilingual = plan.is_bilingual
         stop_check = self._stop_check
@@ -774,13 +784,22 @@ class TranslationClient:
         miss_map: Dict[str, List[int]] = {}
         for gsid, sent in missing:
             miss_map.setdefault(sent, []).append(gsid)
-        consec_fail = 0
-        for i, (orig, gsids) in enumerate(miss_map.items(), 1):
+
+        def request(number: int, fn: Callable, *args) -> List[Dict]:
+            if stop_check and stop_check():
+                raise TranslationStopped()
+            result = self._wait_for_batch(executor.submit(fn, *args), number, len(miss_map),
+                                          len(plan.blocks), repair=True)
+            # 请求返回与点击停止可能同时发生，提交给缓存和断点前再核对。
             if stop_check is not None and stop_check():
                 raise TranslationStopped()
+            return result
+
+        consec_fail = 0
+        for i, (orig, gsids) in enumerate(miss_map.items(), 1):
             got_translation = False
             try:
-                items = self._translate_batch([orig], "", 0)
+                items = request(i, self._translate_batch, [orig], "", 0)
                 zh = ""
                 if items:
                     it = items[0]
@@ -789,7 +808,7 @@ class TranslationClient:
                     zh = str(it.get("zh") or "").strip()
                 if not _valid_translation(orig, zh, self.target_lang, self.name_translations):
                     # 最后兜底：纯文本单句
-                    plain = self._call_api_single_plain(orig)
+                    plain = request(i, self._call_api_single_plain, orig)
                     if plain:
                         zh = str(plain[0].get("zh") or "").strip()
                 zh = _enforce_name_translations(orig, zh, self.name_translations)
@@ -921,17 +940,19 @@ class TranslationClient:
             if self._stop_check is not None and self._stop_check():
                 raise TranslationStopped()
             if self.endpoint != translation_endpoint() or not trusted_service():
-                raise ApiUnavailableError("无法核实本机 Hy-MT2 服务身份，已停止发送字幕")
+                raise ApiUnavailableError("无法核实本机 Hy-MT3 服务身份，已停止发送字幕")
             try:
                 with opener.open(req, timeout=API_TIMEOUT) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
                 e.close()
-                # 仅可能与请求内容、长度或拒译有关的错误沿用拆批兜底。
-                if e.code not in (400, 403, 413, 422):
-                    last_err = ApiUnavailableError(f"本地翻译服务不可用：HTTP {e.code}")
-                else:
+                # 请求格式或体积错误时原样重发无益，直接由上层拆批或尝试纯文本。
+                if e.code in (400, 413, 422):
+                    raise RuntimeError(f"HTTP {e.code}") from e
+                if e.code == 403:
                     last_err = RuntimeError(f"HTTP {e.code}")
+                else:
+                    last_err = ApiUnavailableError(f"本地翻译服务不可用：HTTP {e.code}")
                 logger.warning("本地服务 HTTP 错误 (尝试 %d/%d): %s", attempt, API_RETRY_COUNT, e.code)
             except urllib.error.URLError as e:
                 last_err = ApiUnavailableError(f"本地服务连接失败: {type(e.reason).__name__}")
@@ -1223,7 +1244,7 @@ def _apply_batch_translations(
 
 
 def _reassemble_blocks(blocks: List[SubtitleBlock], flat: List[Tuple[int, int, str]],
-                       sent_trans: Dict[int, str]) -> List[str]:
+                       sent_trans: Dict[int, str], sentence_pairs: Optional[SentencePairs] = None) -> List[str]:
     """将句子级翻译结果拼回字幕块级。
 
     规则：
@@ -1244,6 +1265,7 @@ def _reassemble_blocks(blocks: List[SubtitleBlock], flat: List[Tuple[int, int, s
             continue
         pieces: List[str] = []
         any_zh = False
+        complete = True
         for s in sids:
             zh = str(sent_trans.get(s, "") or "").strip()
             if zh:
@@ -1251,8 +1273,12 @@ def _reassemble_blocks(blocks: List[SubtitleBlock], flat: List[Tuple[int, int, s
                 if zh != gsid_to_orig.get(s, ""):
                     any_zh = True
             else:
+                complete = False
                 pieces.append(gsid_to_orig.get(s, ""))
-        if any_zh or (pieces and all(str(sent_trans.get(s, "")).strip() for s in sids)):
+        if complete and len(sids) > 1 and sentence_pairs is not None:
+            # 过滤已有译文后 bidx 已改变，字幕编号仍和完整原文一致。
+            sentence_pairs[block.index] = [(gsid_to_orig[s], text) for s, text in zip(sids, pieces)]
+        if any_zh or complete:
             result.append(_compose_sentences(pieces))
         else:
             result.append(block.text)

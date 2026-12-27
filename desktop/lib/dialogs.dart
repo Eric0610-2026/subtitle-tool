@@ -301,7 +301,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
             ],
           ),
           const Divider(height: 20),
-          Text('本地翻译 · Hy-MT2', style: Theme.of(context).textTheme.titleMedium),
+          Text('本地翻译 · Hy-MT3', style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: 10),
           _language('target_lang', '目标语言'),
           const SizedBox(height: 9),
@@ -634,7 +634,7 @@ class _ModelsDialogState extends State<ModelsDialog> {
         mainAxisSize: MainAxisSize.min,
         children: [
           _row('Whisper', 'whisper'),
-          _row('Hy-MT2', 'hy-mt2'),
+          _row('Hy-MT3', 'hy-mt3'),
           if (state.modelDetail.isNotEmpty) Text(state.modelDetail),
         ],
       ),
