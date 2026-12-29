@@ -149,6 +149,9 @@ class DesktopState extends ChangeNotifier
   String modelDetail = '';
   int overall = 0, stagePercent = 0, previewVersion = 0, previewMotion = 0;
   PreviewData preview = PreviewData();
+  Future<bool> Function()? _confirmEditorExit;
+  bool _confirmingChanges = false;
+  bool _savingSubtitle = false;
   _Appearance _savedAppearance = (mode: ThemeMode.system, accent: null);
   _Appearance? _previewAppearance;
 
@@ -387,29 +390,103 @@ class DesktopState extends ChangeNotifier
     setPreview(value, animate: true);
   }
 
+  Future<bool> _confirmChanges(
+    PreviewData draft,
+    String title, {
+    bool editorChanged = false,
+  }) async {
+    if (_confirmingChanges || _savingSubtitle) return false;
+    if (!draft.dirty && !editorChanged) return true;
+    final context = navigator.currentContext;
+    if (context == null) return false;
+    _confirmingChanges = true;
+    try {
+      final version = previewVersion;
+      final save = await _askSaveChanges(context, title, draft.saveLabel);
+      if (save == null || version != previewVersion) return false;
+      if (!save) return true;
+      final saved = await saveSubtitle(draft);
+      if (saved == null || version != previewVersion) return false;
+      setPreview(saved);
+      return true;
+    } catch (error) {
+      log(_errorText(error), 'ERROR');
+      toast(_errorText(error));
+      return false;
+    } finally {
+      _confirmingChanges = false;
+    }
+  }
+
+  Future<void> startProcessing({bool retry = false, Json? correction}) async {
+    if (!idle || !await _confirmChanges(preview, '开始处理前保存预览修改吗？')) return;
+    if (!idle || closing) return;
+    await call('start_processing', [
+      translate,
+      retry,
+      queue.unchecked,
+      if (correction != null) correction,
+    ]);
+  }
+
   Future<void> openPreview(String path, {bool media = false}) async {
+    if (!idle || _confirmEditorExit != null || !await _confirmChanges(preview, '切换文件前保存预览修改吗？'))
+      return;
     final version = ++previewVersion;
     final result = object(await call('preview', [path, media]));
-    if (version != previewVersion) return;
+    if (version != previewVersion || _confirmEditorExit != null || closing) return;
     setPreview(
       PreviewData(
         text: result['text'] as String? ?? '',
         path: result['path'] as String?,
+        revision: result['revision'] as String?,
         file: path,
       ),
       animate: true,
     );
   }
 
-  Future<String?> saveSubtitle(String text, String? path) async {
-    final target =
-        path ??
-        (await getSaveLocation(suggestedName: '字幕.srt', acceptedTypeGroups: [srtType]))?.path;
+  Future<PreviewData?> saveSubtitle(PreviewData source) async {
+    if (source.live || _savingSubtitle) return null;
+    _savingSubtitle = true;
+    try {
+      var file = source.path;
+      var name = source.comparison ? '双语对照.srt' : '字幕.srt';
+      while (true) {
+        final createOnly = file == null;
+        file ??= await chooseSubtitleFile(name);
+        if (file == null) return null;
+        final result = object(
+          await call('save_preview', [
+            file,
+            source.text,
+            if (createOnly) ...[null, true] else if (source.revision != null) source.revision,
+          ]),
+        );
+        if (result['conflict'] != true) {
+          toast('字幕已保存');
+          return source.saved(file, result['revision'] as String?);
+        }
+        final context = navigator.currentContext;
+        if (context == null ||
+            !await ask(
+              context,
+              createOnly ? '要换个文件名吗？' : '要另存一份字幕吗？',
+              createOnly ? '该位置已有字幕或转写断点，请选择新文件名。取消后会保留当前编辑。' : '原字幕或转写断点已更改，未覆盖原文件。取消后会保留当前编辑。',
+            ))
+          return null;
+        name = '${p.basenameWithoutExtension(file)}.edited.srt';
+        file = null;
+      }
+    } finally {
+      _savingSubtitle = false;
+    }
+  }
+
+  Future<String?> chooseSubtitleFile(String name) async {
+    final target = await getSaveLocation(suggestedName: name, acceptedTypeGroups: [srtType]);
     if (target == null) return null;
-    final file = p.extension(target).isEmpty ? '$target.srt' : target;
-    await call('save_preview', [file, text]);
-    toast('字幕已保存');
-    return file;
+    return p.extension(target.path).isEmpty ? '${target.path}.srt' : target.path;
   }
 
   int _percent(dynamic value) => ((value as num?) ?? 0).round().clamp(0, 100);
@@ -422,6 +499,8 @@ class DesktopState extends ChangeNotifier
       case 'queue':
         if (event['removed'] case final String path) {
           queue.removeCompleted(path);
+        } else if (event['added'] case final List items) {
+          queue.append(items);
         } else if (event['jobs'] is List) {
           queue.replace(event['jobs']);
         }
@@ -511,14 +590,7 @@ class DesktopState extends ChangeNotifier
       case 'preview':
       case 'translation_preview':
         setPreview(
-          PreviewData(
-            text: event['message'] as String? ?? '',
-            path: event['source_path'] as String?,
-            file: event['file'] as String? ?? '',
-            paired: event['paired_preview'] == true || event['type'] == 'translation_preview',
-            fallback: array(event['fallback_rows']),
-            previous: event['type'] == 'translation_preview' ? preview : null,
-          ),
+          PreviewData.fromEvent(event, preview),
           live: event['type'] == 'translation_preview',
         );
         return;
@@ -738,6 +810,8 @@ class DesktopState extends ChangeNotifier
       final context = navigator.currentContext;
       if (context == null || !await ask(context, '停止当前任务并彻底退出？')) return;
     }
+    final editor = _confirmEditorExit;
+    if (!await (editor?.call() ?? _confirmChanges(preview, '退出前保存预览修改吗？'))) return;
     if (closing) return;
     closing = true;
     _windowTimer?.cancel();
@@ -764,14 +838,38 @@ class PreviewData {
   PreviewData({
     String text = '',
     this.path,
+    this.revision,
     this.file = '',
     this.paired = false,
     this.fallback = const [],
+    this.live = false,
+    this.partial = false,
+    this.comparison = false,
+    this.totalSegments,
+    String? originalText,
     PreviewData? previous,
   }) : _text = text,
+       _originalText = originalText,
        _liveRows = previous == null
            ? null
            : (previous.file == file ? previous._liveRows : null) ?? {};
+
+  factory PreviewData.fromEvent(Json event, PreviewData previous) {
+    final live = event['type'] == 'translation_preview';
+    return PreviewData(
+      text: event['message'] as String? ?? '',
+      path: event['source_path'] as String?,
+      revision: event['revision'] as String?,
+      file: event['file'] as String? ?? '',
+      paired: event['paired_preview'] == true || live,
+      fallback: array(event['fallback_rows']),
+      live: live,
+      partial: event['partial'] == true,
+      comparison: event['translation_only'] == true && event['paired_preview'] == true,
+      totalSegments: event['total_segments'] as int?,
+      previous: live ? previous : null,
+    );
+  }
 
   // Only live translations share this bounded cache. Full SRT snapshots stay independent.
   final Map<int, (String, _PreviewRow)>? _liveRows;
@@ -787,11 +885,45 @@ class PreviewData {
   }
 
   final String? path;
+  final String? revision;
   final String file;
   final bool paired;
   final List<dynamic> fallback;
+  final bool live;
+  final bool partial;
+  final bool comparison;
+  final int? totalSegments;
+  final String? _originalText;
+  bool get dirty => _originalText != null && _originalText != text;
+  String get saveLabel => comparison && path == null ? '另存双语对照' : '保存字幕';
   List<_PreviewRow>? _rows;
   List<_PreviewRow> get rows => _rows ??= _parseRows();
+
+  PreviewData withText(String value) => PreviewData(
+    text: value,
+    originalText: _originalText ?? text,
+    path: path,
+    revision: revision,
+    file: file,
+    paired: paired,
+    fallback: fallback,
+    comparison: comparison,
+    live: live,
+    partial: partial,
+    totalSegments: value == text ? totalSegments : null,
+  );
+
+  PreviewData saved(String target, String? version) => PreviewData(
+    text: text,
+    path: target,
+    revision: version,
+    file: file,
+    paired: paired,
+    fallback: fallback,
+    comparison: comparison,
+    partial: partial,
+    totalSegments: totalSegments,
+  );
 
   void append(String block) {
     if (rows.length >= 100 || block.isEmpty) return;

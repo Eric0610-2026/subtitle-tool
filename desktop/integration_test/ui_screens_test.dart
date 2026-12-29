@@ -28,10 +28,15 @@ We tuck repetitive steps away and keep important states in view.
 class _FakeBackend extends Backend {
   _FakeBackend() : super('');
   final starts = <List<dynamic>>[];
+  final saves = <List<dynamic>>[];
 
   @override
   Future<dynamic> call(String command, [List<dynamic> args = const []]) async {
     switch (command) {
+      case 'save_preview':
+        saves.add(args);
+        if (saves.length == 1) return {'conflict': true};
+        return {'revision': 'saved-${saves.length}'};
       case 'start_processing':
         starts.add(args);
         return null;
@@ -140,6 +145,7 @@ void main() {
       PreviewData(
         text: _sample.trim(),
         path: r'D:\Videos\待处理\晨间访谈.srt',
+        revision: 'opened',
         file: r'D:\Videos\待处理\晨间访谈.srt',
         paired: true,
       ),
@@ -262,8 +268,58 @@ void main() {
     await tester.pump();
     expect(find.text('保存字幕'), findsWidgets);
     await capture('editor-light');
-    Navigator.of(tester.element(find.text('应用到预览'))).pop();
-    await tester.pump(const Duration(milliseconds: 500));
+    await tester.tap(find.text('保存字幕').last);
+    await tester.pumpAndSettle();
+    expect(find.text('要另存一份字幕吗？'), findsOneWidget);
+    await capture('save-conflict-light');
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(find.text('应用到预览'), findsOneWidget);
+    expect(backend.saves.single.last, 'opened');
+    await tester.tap(find.text('应用到预览'));
+    await tester.pumpAndSettle();
+    expect(state.preview.revision, 'opened');
+    for (final expected in ['opened', 'saved-2']) {
+      await tester.tap(find.text('保存字幕'));
+      await tester.pumpAndSettle();
+      expect(backend.saves.last.last, expected);
+    }
+    expect(state.preview.revision, 'saved-3');
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+
+    final saved = state.preview;
+    state.setPreview(
+      PreviewData.fromEvent({
+        'type': 'translation_preview',
+        'file': saved.file,
+        'message': saved.text,
+        'total_segments': 201,
+      }, saved),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('仅实时预览'), findsOneWidget);
+    await tester.tap(find.text('保存字幕'), warnIfMissed: false);
+    await tester.pumpAndSettle();
+    expect(backend.saves.length, 3);
+    await capture('readonly-preview-light');
+    state.setPreview(
+      PreviewData.fromEvent({
+        'type': 'preview',
+        'partial': true,
+        'message': saved.text,
+        'source_path': r'D:\Videos\待处理\晨间访谈.translated.partial.srt',
+        'revision': 'partial',
+      }, state.preview),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('部分稿'), findsOneWidget);
+    await tester.tap(find.text('保存字幕'));
+    await tester.pumpAndSettle();
+    expect(backend.saves.last, [state.preview.path, saved.text, 'partial']);
+    state.setPreview(saved);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
 
     await tester.tap(find.text('本地模型管理'));
     await tester.pump(const Duration(milliseconds: 600));

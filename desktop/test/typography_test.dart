@@ -10,7 +10,31 @@ const _sample = '''
 Today I want to talk about why some tools feel effortless to use.
 ''';
 
-Future<DesktopState> _state(
+class _ReviewState extends DesktopState {
+  final calls = <(String, List<dynamic>)>[];
+  final targets = <String?>[];
+  bool conflict = false;
+
+  @override
+  Future<String?> chooseSubtitleFile(String name) async => targets.removeAt(0);
+
+  @override
+  Future<dynamic> call(String command, [List<dynamic> args = const []]) async {
+    calls.add((command, args));
+    switch (command) {
+      case 'analyze':
+        return {'blocks': (args.first as String).trim().split('\n\n')};
+      case 'save_preview':
+        return conflict ? {'conflict': true} : {'revision': 'v2'};
+      case 'preview':
+        return {'text': _sample.trim(), 'path': 'other.srt', 'revision': 'v1'};
+      default:
+        return {};
+    }
+  }
+}
+
+Future<_ReviewState> _state(
   WidgetTester tester, {
   required bool reduceMotion,
   Size size = const Size(1280, 880),
@@ -19,7 +43,7 @@ Future<DesktopState> _state(
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.reset);
-  final state = DesktopState()
+  final state = _ReviewState()
     ..initial = {
       'languages': const {'zh': '中文', 'en': '英语'},
       'media': const ['.mp4', '.wav'],
@@ -60,6 +84,175 @@ String? _font(WidgetTester tester, String text) {
 }
 
 void main() {
+  testWidgets('preview and single selection are separate while idle and running', (tester) async {
+    final state = await _state(tester, reduceMotion: true);
+    final queue = state.queue;
+    queue.append([
+      {'path': 'b.mp4', 'name': 'b.mp4'},
+      {'path': 'c.mp4', 'name': 'c.mp4'},
+    ]);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('示例视频.mp4'));
+    await tester.pumpAndSettle();
+    expect(state.calls.single.$1, 'preview');
+    expect(queue.selected.length, 3);
+    state.busy = 'pipeline';
+    queue.replace([
+      {...queue.jobs.first, 'active': true},
+      ...queue.jobs.skip(1),
+    ]);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('示例视频.mp4'));
+    await tester.pumpAndSettle();
+    expect(queue.selected.length, 3);
+    expect(state.calls.length, 1);
+    await tester.tap(find.byType(Checkbox).at(1));
+    await tester.pumpAndSettle();
+    expect(state.calls.last.$2, [
+      'unchecked',
+      ['b.mp4'],
+    ]);
+    await tester.tap(find.byIcon(Icons.filter_1_outlined).last);
+    await tester.pumpAndSettle();
+    expect(queue.selected, {'c.mp4'});
+  });
+
+  testWidgets('live fragments are read-only and comparison exports use new files', (tester) async {
+    final state = await _state(tester, reduceMotion: true);
+    final text = List.generate(
+      100,
+      (i) => '${i + 1}\n00:00:01,000 --> 00:00:02,000\n原文\n译文$i',
+    ).join('\n\n');
+    final live = PreviewData.fromEvent({
+      'type': 'translation_preview',
+      'message': text,
+      'total_segments': 101,
+    }, state.preview);
+    state.setPreview(live);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('仅实时预览'), findsOneWidget);
+    expect(find.text('100 / 101 段'), findsOneWidget);
+    for (final label in ['保存字幕', '分页编辑', '字幕质检', '时间偏移']) {
+      await tester.tap(find.text(label), warnIfMissed: false);
+      await tester.pumpAndSettle();
+    }
+    expect(state.calls, isEmpty);
+    state.setPreview(
+      PreviewData.fromEvent({
+        'type': 'preview',
+        'message': text,
+        'total_segments': 100,
+        'paired_preview': true,
+        'translation_only': true,
+      }, live),
+    );
+    state.targets.addAll(['existing.partial.srt', 'copy.srt']);
+    state.conflict = true;
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('另存双语对照'));
+    await tester.pumpAndSettle();
+    expect(find.text('要换个文件名吗？'), findsOneWidget);
+    expect(state.calls.single.$2, ['existing.partial.srt', text, null, true]);
+    state.conflict = false;
+    await tester.tap(find.text('确定'));
+    await tester.pumpAndSettle();
+    expect(state.calls.last.$2, ['copy.srt', text, null, true]);
+    expect(state.preview.path, 'copy.srt');
+    await tester.tap(find.text('保存字幕'));
+    await tester.pumpAndSettle();
+    expect(state.calls.last.$2, ['copy.srt', text, 'v2']);
+    expect(state.preview.dirty, isFalse);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 10));
+  });
+
+  testWidgets('two-page edits survive close, conflict, switching and start cancellation', (
+    tester,
+  ) async {
+    final state = await _state(tester, reduceMotion: true);
+    final text = List.generate(
+      101,
+      (i) => '${i + 1}\n00:00:01,000 --> 00:00:02,000\n原文$i',
+    ).join('\n\n');
+    state.setPreview(PreviewData(text: text, path: 'draft.srt', revision: 'v1'));
+    await tester.pumpAndSettle();
+    Future<void> tap(String label) async {
+      await tester.tap(find.text(label).last);
+      await tester.pumpAndSettle();
+    }
+
+    await tap('分页编辑');
+    final editor = find.byWidgetPredicate((w) => w is TextField && w.expands);
+    final first = tester.widget<TextField>(editor).controller!.text;
+    await tester.enterText(editor, first.replaceFirst('原文0', '第一页改动'));
+    await tap('下一页');
+    final controller = tester.widget<TextField>(editor).controller!;
+    await tester.enterText(editor, controller.text.replaceFirst('原文100', '第二页改动'));
+    controller.selection = const TextSelection.collapsed(offset: 3);
+    await tester.tap(find.byIcon(Icons.close).last);
+    await tester.pumpAndSettle();
+    expect(find.text('关闭前保存编辑器修改吗？'), findsOneWidget);
+    state.conflict = true;
+    await tap('保存字幕');
+    await tap('取消');
+    expect(controller.selection.extentOffset, 3);
+    expect(controller.text, contains('第二页改动'));
+    await tap('应用到预览');
+    expect(state.preview.dirty, isTrue);
+    expect(state.preview.text, contains('第一页改动'));
+    expect(state.preview.text, contains('第二页改动'));
+    await tap('示例视频.mp4');
+    expect(find.text('切换文件前保存预览修改吗？'), findsOneWidget);
+    await tap('取消');
+    await tap('开始处理');
+    expect(find.text('开始处理前保存预览修改吗？'), findsOneWidget);
+    await tap('取消');
+    expect(state.calls.map((call) => call.$1), ['analyze', 'save_preview']);
+    final quit = state.quit();
+    await tester.pumpAndSettle();
+    await tap('取消');
+    await quit;
+    expect(state.closing, isFalse);
+    expect(state.preview.dirty, isTrue);
+    state.conflict = false;
+    await tap('重试');
+    await tap('保存字幕');
+    expect(state.preview.dirty, isFalse);
+    expect(state.calls.last.$1, 'start_processing');
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 10));
+  });
+
+  test('queue appends preserve unchecked rows and ignore repeated paths', () {
+    final queue = DesktopState().queue;
+    queue.replace([
+      {'path': 'first', 'active': true},
+    ]);
+    queue.setSelected('first', false);
+    final before = queue.jobs;
+    var updates = 0;
+    queue.addListener(() => updates++);
+    queue.append([
+      {'path': 'first', 'active': false},
+      {'path': 'ignored', 'ignored': true},
+      {'path': 'added'},
+    ]);
+    queue.append([
+      {'path': 'added'},
+    ]);
+    expect(updates, 1);
+    expect(before.length, 1);
+    expect(queue.jobs.first['active'], isTrue);
+    expect(queue.unchecked, ['first', 'ignored']);
+    expect(queue.selected, {'added'});
+    expect(queue.canChangeSelection, isTrue);
+    queue.removeCompleted('first');
+    expect(queue.paths, {'ignored', 'added'});
+    queue.setSelected('added', false);
+    expect(queue.hasJobs.value, isFalse);
+    expect(queue.canChangeSelection, isFalse);
+  });
+
   test('completion bursts preserve selection, order and previously rendered rows', () {
     final queue = DesktopState().queue;
     final items = [

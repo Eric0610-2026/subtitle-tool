@@ -68,18 +68,15 @@ class _JobQueue extends ChangeNotifier {
     _publish();
   }
 
-  void replace(dynamic items) {
-    final previous = _byPath;
-    _byPath = {};
-    _inactive = _runnable = _selectedInactive = _selectedRunnable = 0;
-    for (final item in array(items)) {
+  void _insert(List<dynamic> items, {Map<String, Json>? previous}) {
+    for (final item in items) {
       final job = item is Json ? item : object(item);
       final path = job['path'] as String;
       if (_byPath.containsKey(path)) continue;
       _byPath[path] = job;
       if (job['ignored'] != true) {
         _runnable++;
-        if (!previous.containsKey(path)) selected.add(path);
+        if (previous?.containsKey(path) != true) selected.add(path);
         if (selected.contains(path)) _selectedRunnable++;
       }
       if (job['active'] != true) {
@@ -87,6 +84,19 @@ class _JobQueue extends ChangeNotifier {
         if (selected.contains(path)) _selectedInactive++;
       }
     }
+  }
+
+  void append(List<dynamic> items) {
+    final before = _byPath.length;
+    _insert(items);
+    if (_byPath.length != before) _publish();
+  }
+
+  void replace(dynamic items) {
+    final previous = _byPath;
+    _byPath = {};
+    _inactive = _runnable = _selectedInactive = _selectedRunnable = 0;
+    _insert(array(items), previous: previous);
     selected.removeWhere((path) => !_byPath.containsKey(path));
     if (_byPath[_current]?['active'] != true) _current = null;
     _failed.removeWhere((path) => _byPath[path]?['active'] != true);
@@ -472,29 +482,37 @@ class _QueueTileState extends State<_QueueTile> {
           ],
         ],
       ),
-      trailing: ReorderableDragStartListener(
-        index: widget.index,
-        enabled: state.ready && queue.paths.contains(path),
-        child: Padding(
-          padding: const EdgeInsets.all(7),
-          child: MouseRegion(
-            cursor: SystemMouseCursors.grab,
-            child: Icon(
-              Icons.drag_indicator_rounded,
-              size: 19,
-              color: colors.onSurfaceVariant.withValues(alpha: .65),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          FButton.icon(
+            variant: .ghost,
+            size: .sm,
+            semanticsLabel: '只选此项',
+            semanticsTooltip: '只选此项',
+            onPress: state.ready ? () => queue.selectOnly(path) : null,
+            child: const Icon(Icons.filter_1_outlined, size: 17),
+          ),
+          ReorderableDragStartListener(
+            index: widget.index,
+            enabled: state.ready && queue.paths.contains(path),
+            child: Padding(
+              padding: const EdgeInsets.all(7),
+              child: MouseRegion(
+                cursor: SystemMouseCursors.grab,
+                child: Icon(
+                  Icons.drag_indicator_rounded,
+                  size: 19,
+                  color: colors.onSurfaceVariant.withValues(alpha: .65),
+                ),
+              ),
             ),
           ),
-        ),
+        ],
       ),
-      onTap: !state.ready
-          ? null
-          : () {
-              queue.selectOnly(path);
-              if (state.idle) {
-                unawaited(state.run(() => state.openPreview(path, media: true)));
-              }
-            },
+      onTap: state.idle
+          ? () => unawaited(state.run(() => state.openPreview(path, media: true)))
+          : null,
     );
   }
 }

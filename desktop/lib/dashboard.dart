@@ -288,13 +288,7 @@ class _DashboardState extends State<Dashboard> {
                               prefix: Icon(Icons.play_arrow_rounded),
                               child: Text('开始处理'),
                               onPress: state.idle && state.queue.hasJobs.value
-                                  ? _run(() async {
-                                      await state.call('start_processing', [
-                                        state.translate,
-                                        false,
-                                        state.queue.unchecked,
-                                      ]);
-                                    })
+                                  ? _run(() => state.startProcessing())
                                   : null,
                             ),
                             FButton(
@@ -332,13 +326,7 @@ class _DashboardState extends State<Dashboard> {
                               prefix: Icon(Icons.refresh_rounded),
                               child: Text('重试'),
                               onPress: state.idle && state.queue.hasJobs.value
-                                  ? _run(() async {
-                                      await state.call('start_processing', [
-                                        state.translate,
-                                        true,
-                                        state.queue.unchecked,
-                                      ]);
-                                    })
+                                  ? _run(() => state.startProcessing(retry: true))
                                   : null,
                             ),
                             Builder(
@@ -446,12 +434,7 @@ class _DashboardState extends State<Dashboard> {
       source: source,
     );
     if (!mounted || language == null) return;
-    await state.call('start_processing', [
-      state.translate,
-      false,
-      state.queue.unchecked,
-      {'language': language, 'paths': paths},
-    ]);
+    await state.startProcessing(correction: {'language': language, 'paths': paths});
   }
 
   Future<void> _stop() async {
@@ -638,16 +621,23 @@ class _DashboardState extends State<Dashboard> {
     }
     final rows = preview.rows;
     if (rows.isEmpty) _previewLines.clear();
-    final canEdit = state.idle && rows.isNotEmpty;
+    final canEdit = state.idle && rows.isNotEmpty && !preview.live;
     final filename = preview.path ?? preview.file;
+    final total = preview.totalSegments;
+    final label = [
+      if (preview.live) '仅实时预览',
+      if (preview.partial) '部分稿',
+      if (preview.dirty) '未保存',
+      if (filename.isNotEmpty) basename(filename),
+    ].join(' · ');
     return _drop(
       false,
       Panel(
         title: '字幕预览',
         icon: lucide.scan_text,
         count: rows.isEmpty ? null : rows.length,
-        prefix: rows.length == 100 ? '前 ' : '',
-        unit: ' 段',
+        prefix: rows.length == 100 && total == null ? '前 ' : '',
+        unit: total != null && total > rows.length ? ' / $total 段' : ' 段',
         actions: [
           FButton(
             mainAxisSize: .min,
@@ -728,9 +718,9 @@ class _DashboardState extends State<Dashboard> {
           children: [
             Expanded(
               child: Tooltip(
-                message: filename,
+                message: preview.live ? '实时片段只供查看，尚无完整稿可保存。' : filename,
                 child: Text(
-                  filename.isEmpty ? '' : basename(filename),
+                  label,
                   style: Theme.of(context).textTheme.bodySmall,
                   overflow: TextOverflow.ellipsis,
                 ),
@@ -755,16 +745,7 @@ class _DashboardState extends State<Dashboard> {
                         );
                         if (!mounted || state.preview != preview || version != state.previewVersion)
                           return;
-                        state.setPreview(
-                          PreviewData(
-                            text: result['text'] as String,
-                            path: preview.path,
-                            paired: preview.paired,
-                            file: preview.file,
-                            fallback: preview.fallback,
-                          ),
-                          animate: true,
-                        );
+                        state.setPreview(preview.withText(result['text'] as String), animate: true);
                       })
                     : null,
               ),
@@ -774,25 +755,17 @@ class _DashboardState extends State<Dashboard> {
               variant: .secondary,
               size: .sm,
               prefix: Icon(Icons.save_outlined),
-              child: Text('保存字幕'),
+              child: Text(preview.saveLabel),
               onPress: canEdit
                   ? _run(() async {
                       final version = state.previewVersion;
-                      final path = await state.saveSubtitle(preview.text, preview.path);
-                      if (path == null ||
+                      final saved = await state.saveSubtitle(preview);
+                      if (saved == null ||
                           !mounted ||
                           state.preview != preview ||
                           version != state.previewVersion)
                         return;
-                      state.setPreview(
-                        PreviewData(
-                          text: preview.text,
-                          path: path,
-                          file: preview.file,
-                          paired: preview.paired,
-                          fallback: preview.fallback,
-                        ),
-                      );
+                      state.setPreview(saved);
                     })
                   : null,
             ),

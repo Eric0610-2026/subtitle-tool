@@ -651,6 +651,36 @@ class _ModelsDialogState extends State<ModelsDialog> {
   );
 }
 
+Future<bool?> _askSaveChanges(BuildContext context, String title, String label) =>
+    showMotionDialog<bool>(
+      context,
+      Builder(
+        builder: (dialog) => AlertDialog(
+          title: Text(title),
+          content: const Text('放弃修改后，未保存的内容将丢失。'),
+          actions: [
+            FButton(
+              variant: .ghost,
+              mainAxisSize: .min,
+              onPress: () => Navigator.pop(dialog),
+              child: const Text('取消'),
+            ),
+            FButton(
+              variant: .outline,
+              mainAxisSize: .min,
+              onPress: () => Navigator.pop(dialog, false),
+              child: const Text('放弃修改'),
+            ),
+            FButton(
+              mainAxisSize: .min,
+              onPress: () => Navigator.pop(dialog, true),
+              child: Text(label),
+            ),
+          ],
+        ),
+      ),
+    );
+
 class EditorDialog extends StatefulWidget {
   const EditorDialog({
     super.key,
@@ -687,11 +717,13 @@ class _EditorDialogState extends State<EditorDialog> {
   int _pageDirection = 0;
   bool _working = false;
   String? _loadError;
+  String? _initialText;
   bool get _disabled => _working || _pages.isEmpty;
 
   @override
   void initState() {
     super.initState();
+    state._confirmEditorExit = _confirmExit;
     _readSource();
   }
 
@@ -700,6 +732,7 @@ class _EditorDialogState extends State<EditorDialog> {
 
   @override
   void dispose() {
+    if (state._confirmEditorExit == _confirmExit) state._confirmEditorExit = null;
     _editor.dispose();
     _find.dispose();
     _pageField.dispose();
@@ -755,6 +788,8 @@ class _EditorDialogState extends State<EditorDialog> {
           }
           if (_pages.isEmpty) _pages.add(result['text'] as String? ?? text);
           _showPage(index ~/ _size);
+          // Pagination normalizes block separators. Opening and closing alone is not an edit.
+          _initialText ??= _all();
         }
         _issues = check ? array(result['issues']) : null;
         _working = false;
@@ -848,35 +883,57 @@ class _EditorDialogState extends State<EditorDialog> {
     }
   }
 
+  PreviewData _draft() {
+    if (_initialText == null) return widget.source;
+    final text = _all();
+    return text == _initialText ? widget.source : widget.source.withText(text);
+  }
+
+  Future<bool> _confirmExit() async {
+    if (_working) return false;
+    return state._confirmChanges(_draft(), '退出前保存字幕修改吗？');
+  }
+
+  Future<void> _close() async {
+    if (_working) return;
+    final draft = _draft();
+    if (draft != widget.source &&
+        !await state._confirmChanges(draft, '关闭前保存编辑器修改吗？', editorChanged: true))
+      return;
+    if (mounted) Navigator.pop(context);
+  }
+
   Future<void> _apply(bool save) => state.run(() async {
     if (_disabled) return;
     final version = state.previewVersion;
-    final text = _all();
-    var path = widget.source.path;
+    var edited = _draft();
     if (save) {
       setState(() => _working = true);
       try {
-        path = await state.saveSubtitle(text, path);
+        final saved = await state.saveSubtitle(edited);
+        if (saved == null) return;
+        edited = saved;
       } finally {
         if (mounted) setState(() => _working = false);
       }
-      if (!mounted || path == null || version != state.previewVersion) return;
+      if (!mounted || version != state.previewVersion) return;
     }
-    state.applyPreview(
-      PreviewData(
-        text: text,
-        path: path,
-        file: widget.source.file,
-        paired: widget.source.paired,
-        fallback: widget.source.fallback,
-      ),
-    );
+    state.applyPreview(edited);
     if (mounted) Navigator.pop(context);
   });
 
   @override
-  Widget build(BuildContext context) => DialogFrame(
+  Widget build(BuildContext context) => PopScope<void>(
+    canPop: false,
+    onPopInvokedWithResult: (didPop, _) {
+      if (!didPop) unawaited(_close());
+    },
+    child: _content(),
+  );
+
+  Widget _content() => DialogFrame(
     title: _working && _pages.isNotEmpty ? '字幕编辑 · 处理中…' : '字幕编辑',
+    dismiss: !_working,
     icon: lucide.file_pen_line,
     width: 900,
     body: SizedBox(
@@ -1055,7 +1112,7 @@ class _EditorDialogState extends State<EditorDialog> {
         variant: .primary,
         size: .md,
         prefix: Icon(Icons.save_outlined),
-        child: Text('保存字幕'),
+        child: Text(widget.source.saveLabel),
         onPress: _disabled ? null : () => unawaited(_apply(true)),
       ),
     ],

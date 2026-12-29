@@ -129,7 +129,7 @@ class Backend {
       'id': id,
       'command': command,
       'args': args,
-      if (command == 'initial_state') 'queueDeltas': true,
+      if (command == 'initial_state') ...{'queueDeltas': true, 'queueAppends': true},
     };
     final reply = _pending[id] = Completer<dynamic>();
     // Keep request order when a large save is still being encoded.
