@@ -217,6 +217,20 @@ class TestSplitSentences(unittest.TestCase):
 
 
 class TestCacheKey(unittest.TestCase):
+    def test_short_acronyms_do_not_share_an_ambiguous_legacy_key(self):
+        import hashlib
+
+        for acronym in ("US", "IT!", "CAN", "WILL?"):
+            with self.subTest(acronym=acronym):
+                lower = acronym.lower()
+                old = hashlib.sha256(f"v2\nm\nbilingual\nzh\n{lower}".encode()).hexdigest()
+                upper_key = sentence_cache_key(acronym, "m", True)
+                lower_key = sentence_cache_key(lower, "m", True)
+                self.assertEqual(len({old, upper_key, lower_key}), 3)
+                self.assertEqual(lower_key, sentence_cache_key(lower.capitalize(), "m", True))
+        legacy = hashlib.sha256(b"v2\nm\nbilingual\nzh\nhello").hexdigest()
+        self.assertEqual(sentence_cache_key("Hello", "m", True), legacy)
+
     def test_deterministic_and_distinguishing(self):
         # 确定性 + 长度
         a = sentence_cache_key("Hello", "m", True)
@@ -261,6 +275,12 @@ class TestHasChinese(unittest.TestCase):
             ("カタカナです", "zh", False),
             ("返事をください", "", False),
             ("こんにちは\n世界", "ja", False),
+            ("こんにちは\n你好", "ja", True),
+            ("大丈夫\n没关系", "ja", True),
+            ("大丈夫\n先生", "ja", False),
+            ("午後\n日没", "ja", False),
+            ("你好\nこれは何ですか", "ja", False),
+            ("先生", "ja", False),
             ("Hello\n世界です", "", False),
             ("Hello 老师, please come here.", "en", False),
             ("Hello\n老师 please come here", "en", False),
@@ -520,6 +540,26 @@ class TestWrapSubtitleText(unittest.TestCase):
         self.assertEqual(wrap_subtitle_text("", self.M), "")
         long_line = "无折行" * 30
         self.assertEqual(wrap_subtitle_text(long_line, 0), long_line)
+
+    def test_long_unbroken_lines_keep_text_and_width_without_recursion(self):
+        for raw in ("超长字幕" * 8000, "longword" * 4000, "你好，世界！" * 5000):
+            with self.subTest(prefix=raw[:8]):
+                lines = wrap_subtitle_text(raw, self.M).splitlines()
+                self.assertTrue(all(0 < len(line) <= self.M for line in lines))
+                self.assertEqual("".join(lines), raw)
+        self.assertEqual(wrap_subtitle_text("abcdefg ab", 5), "abcde\nfg ab")
+        self.assertEqual(wrap_subtitle_text("甲 ，乙　丙", 1), "甲\n，\n乙\n丙")
+
+    def test_forced_bilingual_cuts_skip_word_breaking_and_keep_timings(self):
+        source = "火车🚃站" * 500
+        target = "列车到站" * 500
+        with patch("subtitle_app.srt_utils._cjk_word_breaks") as words:
+            blocks, texts = split_bilingual_subtitles(
+                [SubtitleBlock(1, 0, 8, source)], [target], 4)
+            words.assert_not_called()
+        self.assertEqual(texts, ["火车🚃站\n列车到站"] * 500)
+        self.assertEqual([(b.start, b.end) for b in blocks],
+                         [(i * 16 / 1000, (i + 1) * 16 / 1000) for i in range(500)])
 
     def test_cjk_splits_at_punctuation_within_width(self):
         # 用户实际示例：34 字中文行应在标点附近折成两行，每行 <= 25

@@ -32,6 +32,14 @@ _CJK_RE = re.compile(
     r"[\u4e00-\u9fff\u3400-\u4dbf\U00020000-\U0002a6df\u2e80-\u2eff"
     r"\u3000-\u303f\uff00-\uffef\u3040-\u309f\u30a0-\u30ff\uac00-\ud7af]"
 )
+_CJK_RUN_RE = re.compile(_CJK_RE.pattern + "+")
+
+
+def _cjk_count(text: str) -> int:
+    """按连续区间计数，不为每个汉字单独分配字符串。"""
+    if text.isascii():
+        return 0
+    return sum(m.end() - m.start() for m in _CJK_RUN_RE.finditer(text))
 
 # ── 常量（从 config.json 读取）──
 
@@ -230,13 +238,16 @@ def publish_new_file(candidate: Path, target: Path) -> None:
         candidate.unlink()
 
 
-def atomic_write_text(path: Path, text: str, *, replace: bool = True) -> None:
+def atomic_write_text(path: Path, text: str, *, replace: bool = True,
+                      before_publish: Optional[Callable[[], None]] = None) -> None:
     """只在同目录临时文件写入并关闭成功后替换目标，失败时保留原文件。"""
     tmp = tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", mode="w",
                                       encoding="utf-8", delete=False)
     try:
         with tmp:
             tmp.write(text)
+        if before_publish is not None:
+            before_publish()
         if replace:
             Path(tmp.name).replace(path)
         else:
@@ -245,8 +256,9 @@ def atomic_write_text(path: Path, text: str, *, replace: bool = True) -> None:
         Path(tmp.name).unlink(missing_ok=True)
 
 
-def save_subtitle(path: Path, text: str) -> None:
-    atomic_write_text(path, text)
+def save_subtitle(path: Path, text: str, *, replace: bool = True,
+                  before_publish: Optional[Callable[[], None]] = None) -> None:
+    atomic_write_text(path, text, replace=replace, before_publish=before_publish)
 
 
 def save_json(path: Path, data: Any, *, indent: Optional[int] = 2) -> None:
@@ -379,7 +391,7 @@ def check_subtitle_quality(
             cps = len(chars) / duration
             if cps <= 12:
                 continue
-            max_cps = 12 if len(_CJK_RE.findall(chars)) * 2 >= len(chars) else 20
+            max_cps = 12 if _cjk_count(chars) * 2 >= len(chars) else 20
             if cps > max_cps:
                 messages.append(f"阅读速度过快（{cps:.1f} 字符/秒，提示线 {max_cps}）")
                 break
@@ -562,8 +574,7 @@ def wrap_subtitle_text(text: str,
         if len(line) <= max_chars:
             out_lines.append(line)
             continue
-        cjk_count = len(_CJK_RE.findall(line))
-        if cjk_count >= max(1, len(line) // 2):
+        if _cjk_count(line) >= max(1, len(line) // 2):
             out_lines.extend(_wrap_cjk_line(line, max_chars))
         else:
             out_lines.extend(_wrap_latin_line(line, max_chars))
@@ -571,41 +582,26 @@ def wrap_subtitle_text(text: str,
 
 
 def _wrap_cjk_line(line: str, max_chars: int) -> List[str]:
-    """折一行 CJK 文本：优先在标点后断行。
-
-    断点选择规则：
-    - 优先取 [ceil(n/2), max_chars] 内最靠后的标点（折得均衡，避免尾部短行）；
-    - 该区间无标点时：若整行 <= 2*max_chars，按中点均分两段（避免标点切出
-      超长首行 + 极短尾行）；否则退回 [1, max_chars] 内最靠后的标点；
-    - 完全无标点可断：按中点均分递归折行，保证每行 <= max_chars。
-    """
+    """按原文下标折行，避免超长行递归和反复复制剩余全文。"""
     line = line.strip()
-    n = len(line)
-    if n <= max_chars:
-        return [line] if line else []
-
-    half = (n + 1) // 2
-    min_tail = max(2, n // 3)  # 尾行最短长度，避免切出孤零零的一两个字
-
-    def _punct_cut(lo: int, hi: int) -> int:
-        """在 [lo, hi]（闭区间，字符位置）内找最靠后的标点断点（切在标点后）"""
-        for i in range(min(hi, max_chars), lo - 1, -1):
-            if 1 <= i <= n - 1 and line[i - 1] in _CJK_PUNCTUATION:
-                return i
-        return -1
-
-    cut = _punct_cut(half, max_chars) if half <= max_chars else -1
-    if cut <= 0 and n <= 2 * max_chars:
-        return [line[:half].strip(), line[half:].strip()]
-    if cut <= 0:
-        cut = _punct_cut(min_tail, max_chars)
-    if cut <= 0:
-        cut = min(half, max_chars)  # 无标点：均分，且切点不能超宽
-
-    head = line[:cut].strip()
-    tail_rest = line[cut:].strip()
-    result = [head] if head else []
-    result.extend(_wrap_cjk_line(tail_rest, max_chars))
+    result = []
+    start = 0
+    while len(line) - start > max_chars:
+        n = len(line) - start
+        # 最后两行尽量均分。更长的行沿用原来的标点搜索范围。
+        half = (n + 1) // 2
+        low = half if half <= max_chars else max(2, n // 3)
+        cut = min(half, max_chars)
+        for i in range(max_chars, low - 1, -1):
+            if line[start + i - 1] in _CJK_PUNCTUATION:
+                cut = i
+                break
+        result.append(line[start:start + cut].rstrip())
+        start += cut
+        while start < len(line) and line[start].isspace():
+            start += 1
+    if start < len(line):
+        result.append(line[start:])
     return result
 
 
@@ -621,10 +617,14 @@ def _wrap_latin_line(line: str, max_chars: int) -> List[str]:
             continue
         if current:
             result.append(current)
-        while len(w) > max_chars:
-            result.append(w[:max_chars])
-            w = w[max_chars:]
-        current = w
+        # 最后一段留给下一个词继续拼接，包括长度恰好为行宽的情况。
+        if len(w) <= max_chars:
+            current = w
+        else:
+            tail = (len(w) - 1) // max_chars * max_chars
+            for start in range(0, tail, max_chars):
+                result.append(w[start:start + max_chars])
+            current = w[tail:]
     if current:
         result.append(current)
     return result
@@ -655,39 +655,44 @@ def split_bilingual_subtitles(
 
     def parts(line: str, count: int) -> List[str]:
         # 每段至少保留一个字符，且剩余文本能在余下段数内放下。
-        remaining = line
+        if count == 1:
+            return [line]
+        start = 0
         result = []
         boundaries = None
+        tolerance = max(1, max_chars // 3)
         for left in range(min(count, len(line)), 1, -1):
-            if len(remaining) < left:
+            remaining = len(line) - start
+            if remaining < left:
                 # 切掉分隔空格后可用字符可能减少，按剩余字符数继续切，不能把长尾整段塞进末行。
                 continue
-            low = max(1, len(remaining) - (left - 1) * max_chars)
-            high = min(max_chars, len(remaining) - left + 1)
-            target = len(remaining) / left
-            candidates = range(low, high + 1)
-            nearby = [i for i in candidates
-                      if abs(i - target) <= max(1, max_chars // 3)
-                      and (remaining[i - 1] in _CJK_PUNCTUATION + ".!?;,:"
-                           or remaining[i - 1].isspace()
-                           or remaining[i].isspace())]
-            if not nearby:
-                if boundaries is None:
-                    boundaries = _cjk_word_breaks(line)
-                if boundaries:
-                    offset = len(line) - len(remaining)
-                    nearby = [i for i in candidates if offset + i in boundaries
-                              and remaining[i] not in _CJK_PUNCTUATION + "」』）】”’"
-                              and remaining[i - 1] not in "「『（【“‘"
-                              and abs(i - target) <= max(1, target / 2)]
-            cut = min(nearby or candidates, key=lambda i: abs(i - target))
-            head, remaining = remaining[:cut].strip(), remaining[cut:].strip()
-            if head:
-                result.append(head)
-            if not remaining:
-                break
-        if remaining:
-            result.append(remaining)
+            low = max(1, remaining - (left - 1) * max_chars)
+            high = min(max_chars, remaining - left + 1)
+            cut = low
+            if low < high:
+                target = remaining / left
+                candidates = range(low, high + 1)
+                nearby = [i for i in candidates
+                          if abs(i - target) <= tolerance
+                          and (line[start + i - 1] in _CJK_PUNCTUATION + ".!?;,:"
+                               or line[start + i - 1].isspace()
+                               or line[start + i].isspace())]
+                if not nearby:
+                    if boundaries is None:
+                        boundaries = _cjk_word_breaks(line)
+                    if boundaries:
+                        nearby = [i for i in candidates if start + i in boundaries
+                                  and line[start + i] not in _CJK_PUNCTUATION + "」』）】”’"
+                                  and line[start + i - 1] not in "「『（【“‘"
+                                  and abs(i - target) <= max(1, target / 2)]
+                cut = min(nearby or candidates, key=lambda i: abs(i - target))
+            result.append(line[start:start + cut].rstrip())
+            start += cut
+            while start < len(line) and line[start].isspace():
+                start += 1
+        result.append(line[start:])
+        if len(result) == count:
+            return result
         # 极短的一侧延续显示，长的一侧仍保持单行且不丢字。
         return [result[min(len(result) - 1, i * len(result) // count)]
                 for i in range(count)]
@@ -781,6 +786,10 @@ def write_srt(path: Path, blocks: List[SubtitleBlock], texts: List[str]) -> None
 
 # ── 句子级处理 ──
 
+_CJK_SENTENCE_BREAK = re.compile(r"(?<=[。！？．｡…])")
+_ENGLISH_SENTENCE_END = re.compile(r"[.!?](?=\s|$)")
+
+
 def split_sentences(text: str) -> List[str]:
     if not text or not text.strip():
         return [text] if text else []
@@ -791,30 +800,23 @@ def split_sentences(text: str) -> List[str]:
         if not para:
             continue
         # 日文与中文共用 U+3002；补充日文常用的 ．｡… 全角/半角句点，避免长句无法断句
-        parts = re.split(r"(?<=[。！？．｡…])", para)
-        for part in parts:
-            if not part.strip():
-                continue
-            sents = _split_english_sentences(part.strip())
-            all_sentences.extend(sents)
+        for part in _CJK_SENTENCE_BREAK.split(para):
+            part = part.strip()
+            if part:
+                all_sentences.extend(_split_english_sentences(part))
     merged = _merge_short_sentences(all_sentences)
     return merged if merged else [text]
 
 
 def _split_english_sentences(text: str) -> List[str]:
     result = []
-    current = ""
-    i = 0
-    while i < len(text):
-        ch = text[i]
-        current += ch
-        if ch in ".!?" and (i + 1 >= len(text) or text[i + 1].isspace()):
-            if ch != "." or _is_sentence_end(text, i):
-                result.append(current.strip())
-                current = ""
-        i += 1
-    if current.strip():
-        result.append(current.strip())
+    start = 0
+    for mark in _ENGLISH_SENTENCE_END.finditer(text):
+        if _is_sentence_end(text, mark.start()):
+            result.append(text[start:mark.end()].strip())
+            start = mark.end()
+    if tail := text[start:].strip():
+        result.append(tail)
     return result if result else [text.strip()]
 
 
@@ -861,8 +863,13 @@ def _is_short_and_no_endmark(s: str) -> bool:
 def sentence_cache_key(sentence: str, model: str, is_bilingual: bool,
                        target_lang: str = "zh") -> str:
     mode = "bilingual" if is_bilingual else "chinese_only"
-    normalized = sentence.strip().lower()
-    payload = f"v2\n{model}\n{mode}\n{target_lang}\n{normalized}".encode("utf-8")
+    text = sentence.strip()
+    # 单独出现的短缩写（如 US、IT）可能与普通单词同形。
+    # 大小写两侧都换键，避免 us 继续命中旧版 US 的译文。
+    short_word = re.fullmatch(r"[^\w]*[A-Za-z]{2,4}[^\w]*", text)
+    version = "v3" if short_word else "v2"
+    normalized = text if short_word and text.isupper() else text.lower()
+    payload = f"{version}\n{model}\n{mode}\n{target_lang}\n{normalized}".encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -1029,11 +1036,14 @@ def has_chinese(text: str, source_lang: str = "") -> bool:
     if "\n" in text:
         parts = text.split("\n", 1)
         second = parts[1].strip()
-        if ((source_lang or "").startswith("ja")
-                or (not (source_lang or "").startswith("zh") and re.search(r"[A-Za-z]{2,}", second))
+        if ((not (source_lang or "").startswith("zh") and re.search(r"[A-Za-z]{2,}", second))
                 or any(0x3040 <= ord(c) <= 0x30FF for c in second)
                 or any(c in _JAPANESE_SPECIFIC_KANJI for c in second)):
             return False
+        if (source_lang or "").startswith("ja"):
+            # 「世界」「先生」等两种语言共用的汉字不能作为已有译文的证据。
+            # 仅在下行出现明确的中文用字或常用短语时跳过。
+            return bool(re.search(r"[你您们吗呢吧这说让请谢对见还为过么谁给听]|謝謝|早上好|没(?:关系|事|有|问题)", second))
         return _has_han(second) or (not second and _has_han(parts[0]))
 
     is_jp = source_lang and source_lang.startswith("ja")

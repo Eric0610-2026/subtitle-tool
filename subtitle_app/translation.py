@@ -30,7 +30,7 @@ from .config import cfg
 from .local_service import local_model_name, translation_endpoint, trusted_service
 from .srt_utils import (
     PREVIEW_BLOCK_LIMIT, SentencePairs, SubtitleBlock, split_sentences, sentence_cache_key,
-    load_json, save_json, atomic_write_text, is_cjk,
+    FileStamp, file_stamp, load_json, save_json, atomic_write_text, is_cjk,
 )
 
 logger = logging.getLogger(__name__)
@@ -41,19 +41,66 @@ _Result = TypeVar("_Result")
 # cache 文件，后写会覆盖先写的增量（缓存条目丢失、重复翻译）。
 # 这里把缓存提升为进程级单例 + 全局锁：所有 client 共享同一份内存 dict，
 # 写盘时串行化，彻底消除互相覆盖。
+class _TranslationCache(dict[str, str]):
+    """把写入权限绑定到缓存实例，切换路径后旧客户端也不能覆盖异常文件。"""
+    writable = True
+    warning = ""
+
+
 _shared_cache_lock = Lock()
-_shared_cache: Dict[str, str] = {}
+_shared_cache = _TranslationCache()
 _shared_cache_path: Optional[Path] = None
 
 
-def _get_shared_cache(cache_path: Path) -> Dict[str, str]:
+def _read_cache(path: Path) -> _TranslationCache:
+    cache = _TranslationCache()
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return cache
+    except OSError:
+        cache.writable = False
+        cache.warning = "无法读取翻译缓存，保留原件，本次仅使用内存缓存"
+        return cache
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        data = None
+    if isinstance(data, dict):
+        for key, text in data.items():
+            if (key.strip() and isinstance(text, str) and text.strip()
+                    and not re.search(r"[\ud800-\udfff]", key + text)):
+                cache[key] = text
+        if len(cache) == len(data):
+            return cache
+    # 回写或清空前必须能恢复原文件，包括无法被 JSON 解析的字节。
+    backup = path.with_suffix(f".{uuid.uuid4().hex}.invalid")
+    try:
+        with backup.open("xb") as stream:
+            stream.write(raw)
+        cache.warning = f"翻译缓存格式异常，原件已备份为 {backup.name}，保留 {len(cache)} 条有效记录"
+    except OSError:
+        cache.writable = False
+        cache.warning = "翻译缓存格式异常，备份失败，保留原件，本次仅使用内存缓存"
+    return cache
+
+
+def _get_shared_cache(cache_path: Path, post: Optional[Callable] = None) -> _TranslationCache:
     """返回绑定到 cache_path 的进程级共享缓存 dict（懒加载）。"""
     global _shared_cache, _shared_cache_path
     with _shared_cache_lock:
         if _shared_cache_path != cache_path:
-            _shared_cache = load_json(cache_path, {})
+            _shared_cache = _read_cache(cache_path)
             _shared_cache_path = cache_path
-        return _shared_cache
+            if _shared_cache.warning:
+                logger.warning("%s", _shared_cache.warning)
+        cache = _shared_cache
+        warning = cache.warning
+        if post is not None:
+            cache.warning = ""
+    if warning and post is not None:
+        post({"type": "log", "level": "WARNING", "message": warning})
+    return cache
 
 
 def shared_cache_snapshot(cache_path: Optional[Path] = None) -> Dict[str, str]:
@@ -74,7 +121,7 @@ def remove_shared_cache_entries(keys, cache_path: Optional[Path] = None) -> int:
         removed = set(keys).intersection(cache)
         if not removed:
             return 0
-        if cache_path is not None:
+        if cache_path is not None and cache.writable:
             # 写盘失败时，所有仍持有同一字典的客户端也应看到原有条目和顺序。
             save_json(cache_path, {k: v for k, v in cache.items() if k not in removed})
         for key in removed:
@@ -201,11 +248,22 @@ def _active_names(texts: Iterable[str], names: Dict[str, str]) -> Dict[str, str]
     return {name: target for name, target in names.items() if name in found}
 
 
+def _same_text(source: str, translated: str) -> bool:
+    """忽略标点、大小写和空白，识别模型复述的原文。"""
+    def content(text):
+        for char in text:
+            if not char.isspace() and not unicodedata.category(char).startswith("P"):
+                yield from char.casefold()
+
+    return source == translated or all(a == b for a, b in zip_longest(content(source), content(translated)))
+
+
 def _enforce_name_translations(source: str, translated: str,
                                names: Dict[str, str]) -> str:
     """保护正确译名，按最长匹配一次替换，避免串名和级联替换。"""
     matched = _active_names([source], names)
-    if not matched:
+    # 仅替换复述原文中的人名，会使未翻译的整句被误判为成功。
+    if not matched or _same_text(source, translated):
         return translated
     # 已配置译名始终原样保护，不能把译名内部的短原名再次翻译。
     replacements = {target: target for target in names.values()}
@@ -306,14 +364,14 @@ def _valid_translation(source: str, translated: Optional[str], target_lang: str,
     if not isinstance(translated, str) or not translated.strip():
         return False
 
-    def content(text):
-        for char in text:
-            if not char.isspace() and not unicodedata.category(char).startswith("P"):
-                yield from char.casefold()
-
-    # 异语种译文通常首字就不同，不必为每个缓存命中构造两份规范化全文。
-    if source == translated or all(a == b for a, b in zip_longest(content(source), content(translated))):
+    if _same_text(source, translated):
         return False
+    if names:
+        # 模型可能另译姓名或改用代词。原文和译文都按最长姓名匹配，
+        # 避免「安莉」同时满足「安」和「安莉」两个译名。
+        required = {names[m.group()] for m in _name_spans(source, names)}
+        if required and not required.issubset(m.group() for m in _name_spans(translated, names.values())):
+            return False
     if not target_lang.startswith("zh"):
         return True
     if re.search(r"(?:无法|不能|不便)(?:为你|为您)?(?:翻译|提供翻译)|"
@@ -355,6 +413,24 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def checkpoint_source_language(source_srt: Path) -> Optional[str]:
+    """仅在对应原稿未被换掉时复用断点记录的源语言。"""
+    state = load_json(source_srt.with_suffix(".translate_state.json"))
+    if (not isinstance(state, dict) or not isinstance(state.get("originals", {}), dict)
+            or not isinstance(state.get("done", {}), dict)):
+        return None
+    lang = state.get("source_lang")
+    if not isinstance(lang, str) or not re.fullmatch(r"[A-Za-z]{2,3}", lang):
+        return None
+    if "source_stamp" in state:
+        try:
+            if state["source_stamp"] != list(file_stamp(source_srt)):
+                return None
+        except OSError:
+            return None
+    return lang.lower()
+
+
 @dataclass
 class _TranslationPlan:
     """单个文件的句子位置、恢复结果和待翻译句子。重复原文只提交一次。"""
@@ -366,6 +442,8 @@ class _TranslationPlan:
     pending: Dict[str, List[int]]
     is_bilingual: bool
     state_path: Optional[Path]
+    source_lang: str = "auto"
+    source_stamp: Optional[FileStamp] = None
     journal: Optional[CheckpointJournal] = None
     dirty: set[int] = field(default_factory=set)
 
@@ -408,7 +486,7 @@ class TranslationClient:
             _validation_patterns(tuple(self.name_translations.items()))
         # 进程级共享缓存：并发流水线中所有 client 共享同一内存 dict，
         # 配合全局锁保证写盘串行，避免后写覆盖先写导致缓存丢失
-        self.cache: Dict[str, str] = _get_shared_cache(cache_path)
+        self.cache = _get_shared_cache(cache_path, post_ui)
         self.cache_path = cache_path
         self.post_ui = post_ui
         self._cache_lock = _shared_cache_lock
@@ -424,7 +502,7 @@ class TranslationClient:
         self._stop_check = stop_check
         if source_lang.startswith("zh") and self.target_lang.startswith("zh"):
             return [block.text for block in blocks]
-        plan = self._prepare_translation(blocks, is_bilingual, state_path)
+        plan = self._prepare_translation(blocks, is_bilingual, state_path, source_lang)
         flat, sent_trans = plan.flat, plan.translated
         if not flat:
             return [block.text for block in blocks]
@@ -504,8 +582,16 @@ class TranslationClient:
         return result_texts
 
     def _prepare_translation(self, blocks: List[SubtitleBlock], is_bilingual: bool,
-                             state_path: Optional[Path]) -> _TranslationPlan:
+                             state_path: Optional[Path], source_lang: str = "auto") -> _TranslationPlan:
         """按时间划分段落，优先复用有效断点、指定姓名和句子缓存。"""
+        source_stamp = None
+        if state_path and state_path.name.endswith(".translate_state.json"):
+            source = state_path.with_name(state_path.name.removesuffix(".translate_state.json") + ".srt")
+            try:
+                source_stamp = file_stamp(source)
+            except OSError:
+                # 纯内存调用不一定有源文件，仍可按原文逐句恢复。
+                pass
         flat: List[Tuple[int, int, str]] = []
         gsid_to_para: List[int] = []
         para = 0
@@ -594,7 +680,7 @@ class TranslationClient:
                 pending.setdefault(sent, []).append(gsid)
 
         return _TranslationPlan(blocks, flat, gsid_to_para, sent_originals, sent_trans,
-                                pending, is_bilingual, state_path)
+                                pending, is_bilingual, state_path, source_lang, source_stamp)
 
     def _save_state(self, plan: _TranslationPlan, *, final: bool = True) -> None:
         """首批、收尾写完整 JSON，中间只追加上次快照后写入的有效译文。"""
@@ -619,6 +705,8 @@ class TranslationClient:
             plan.dirty.clear()
         state = {
             "model": self.model,
+            "source_lang": plan.source_lang,
+            "source_stamp": plan.source_stamp,
             "target_lang": self.target_lang,
             "name_glossary": self._glossary_fingerprint,
             "done": done,
@@ -805,13 +893,13 @@ class TranslationClient:
                     it = items[0]
                     if not it.get("zh") and it.get("en"):
                         it["zh"] = it["en"]
-                    zh = str(it.get("zh") or "").strip()
+                    zh = _enforce_name_translations(
+                        orig, str(it.get("zh") or "").strip(), self.name_translations)
                 if not _valid_translation(orig, zh, self.target_lang, self.name_translations):
-                    # 最后兜底：纯文本单句
+                    # 纯文本请求也在返回前纠正姓名。
                     plain = request(i, self._call_api_single_plain, orig)
                     if plain:
                         zh = str(plain[0].get("zh") or "").strip()
-                zh = _enforce_name_translations(orig, zh, self.name_translations)
                 if _valid_translation(orig, zh, self.target_lang, self.name_translations):
                     key = sentence_cache_key(orig, self._cache_model, is_bilingual, self.target_lang)
                     with self._cache_lock:
@@ -1052,7 +1140,8 @@ class TranslationClient:
                 keys_to_remove = list(islice(self.cache, excess))
                 for k in keys_to_remove:
                     del self.cache[k]
-            save_json(self.cache_path, self.cache)
+            if self.cache.writable:
+                save_json(self.cache_path, self.cache)
 
     def get_cache_size(self) -> int:
         return len(self.cache)
@@ -1252,34 +1341,37 @@ def _reassemble_blocks(blocks: List[SubtitleBlock], flat: List[Tuple[int, int, s
     - 部分句有译文 → 有译用译、无译保留该句原文再拼合（不再整块丢弃）
     - 全部无译文 → 回退整块原文
     """
-    gsid_to_bidx: Dict[int, List[int]] = {}
-    gsid_to_orig: Dict[int, str] = {}
-    for gsid, bidx, sent in flat:
-        gsid_to_bidx.setdefault(bidx, []).append(gsid)
-        gsid_to_orig[gsid] = sent
-    result: List[str] = []
-    for bidx, block in enumerate(blocks):
-        sids = gsid_to_bidx.get(bidx, [])
-        if not sids:
-            result.append(block.text)
+    # 规划和预览都按原文块顺序展开。直接消费连续的一组句子，无需重建两份全文索引。
+    result = [block.text for block in blocks]
+    start = 0
+    while start < len(flat):
+        gsid, bidx, _ = flat[start]
+        end = start + 1
+        while end < len(flat) and flat[end][1] == bidx:
+            end += 1
+        if end == start + 1:
+            if text := str(sent_trans.get(gsid) or "").strip():
+                result[bidx] = text
+            start = end
             continue
         pieces: List[str] = []
         any_zh = False
         complete = True
-        for s in sids:
-            zh = str(sent_trans.get(s, "") or "").strip()
+        for i in range(start, end):
+            sid, _, original = flat[i]
+            zh = str(sent_trans.get(sid) or "").strip()
             if zh:
                 pieces.append(zh)
-                if zh != gsid_to_orig.get(s, ""):
+                if zh != original:
                     any_zh = True
             else:
                 complete = False
-                pieces.append(gsid_to_orig.get(s, ""))
-        if complete and len(sids) > 1 and sentence_pairs is not None:
+                pieces.append(original)
+        if complete and sentence_pairs is not None:
             # 过滤已有译文后 bidx 已改变，字幕编号仍和完整原文一致。
-            sentence_pairs[block.index] = [(gsid_to_orig[s], text) for s, text in zip(sids, pieces)]
+            sentence_pairs[blocks[bidx].index] = [
+                (flat[i][2], text) for i, text in enumerate(pieces, start)]
         if any_zh or complete:
-            result.append(_compose_sentences(pieces))
-        else:
-            result.append(block.text)
+            result[bidx] = _compose_sentences(pieces)
+        start = end
     return result

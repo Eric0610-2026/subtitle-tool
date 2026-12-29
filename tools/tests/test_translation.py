@@ -66,6 +66,71 @@ class TestNameGlossary(unittest.TestCase):
         self.assertEqual(_active_names(["Ann Lee is here"], names), {"Ann Lee": "安莉"})
         self.assertEqual(_active_names(["Annual report"], names), {})
 
+    def test_required_names_use_boundaries_and_longest_match(self):
+        names = {"Ann": "安", "Ann Lee": "安莉", "Bob": "鲍勃"}
+        self.assertTrue(_valid_translation("Anna is here", "她来了", "zh", names))
+        self.assertTrue(_valid_translation("Ann Lee is here", "安莉来了", "zh", names))
+        self.assertFalse(_valid_translation("Ann Lee met Ann", "安莉来了", "zh", names))
+        self.assertTrue(_valid_translation("Ann Lee met Ann", "安莉见到了安", "zh", names))
+        self.assertFalse(_valid_translation("アンが来た", "Anna arrived", "en", {"アン": "Ann"}))
+
+    def test_repair_does_not_accept_echo_with_only_the_name_replaced(self):
+        with tempfile.TemporaryDirectory() as d:
+            client = TranslationClient(Path(d) / "cache.json", lambda e: None,
+                                       name_translations={"Amy": "艾米"})
+            block = SubtitleBlock(1, 0, 1, "Amy is here.")
+            client._translate_batch = MagicMock(side_effect=[
+                [{"id": 1, "zh": "她来了。"}], [{"id": 1, "zh": "Amy is here!"}]])
+            client._call_api_single_plain = MagicMock(return_value=[{"id": 1, "zh": "艾米来了。"}])
+            self.assertEqual(client.translate_blocks([block], "en", True), ["艾米来了。"])
+            client._call_api_single_plain.assert_called_once_with(block.text)
+            self.assertEqual(list(client.cache.values()), ["艾米来了。"])
+
+    def test_missing_names_repair_per_sentence_and_revalidate_saved_results(self):
+        from subtitle_app.srt_utils import sentence_cache_key
+        with tempfile.TemporaryDirectory() as d:
+            names = {"ソラ": "阿空", "ユキ": "小雪"}
+            client = TranslationClient(Path(d) / "cache.json", lambda e: None, name_translations=names)
+            source = ["ソラと一緒に来るよ。", "ユキも手伝うよ。", "ここで待って。"]
+            blocks = [SubtitleBlock(i + 1, i, i + 1, s) for i, s in enumerate(source + source[:1])]
+            state = Path(d) / "state.json"
+            state.write_text(json.dumps({
+                "model": client.model, "target_lang": "zh", "name_glossary": client._glossary_fingerprint,
+                "originals": {"0": source[0], "2": source[2]}, "done": {"0": "和小空一起来。", "2": "在这等。"}
+            }), encoding="utf-8")
+            key = sentence_cache_key(source[1], client._cache_model, True)
+            client.cache[key] = "她也会帮忙。"
+            client._translate_batch = MagicMock(side_effect=[
+                [{"id": 1, "zh": "和小空一起来。"}, {"id": 2, "zh": "她也会帮忙。"}],
+                [{"id": 1, "zh": "和ソラ一起来。"}],
+                [{"id": 1, "zh": "她也会帮忙。"}],
+            ])
+            client._call_api_single_plain = MagicMock(return_value=[{"id": 1, "zh": "小雪也会帮忙。"}])
+            result = client.translate_blocks(blocks, "ja", True, state)
+            self.assertEqual(result, ["和阿空一起来。", "小雪也会帮忙。", "在这等。", "和阿空一起来。"])
+            self.assertEqual([c.args[0] for c in client._translate_batch.call_args_list],
+                             [source[:2], [source[0]], [source[1]]])
+            client._call_api_single_plain.assert_called_once_with(source[1])
+            self.assertEqual(client.cache[key], result[1])
+            self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["done"],
+                             {str(i): text for i, text in enumerate(result)})
+
+    def test_unresolved_name_stays_out_of_cache_and_checkpoint(self):
+        with tempfile.TemporaryDirectory() as d:
+            client = TranslationClient(Path(d) / "cache.json", lambda e: None,
+                                       name_translations={"ユキ": "小雪"})
+            blocks = [SubtitleBlock(1, 0, 1, "ユキが来た。"), SubtitleBlock(2, 1, 2, "行くよ。")]
+            client._translate_batch = MagicMock(side_effect=[
+                [{"id": 1, "zh": "她来了。"}, {"id": 2, "zh": "走吧。"}], [{"id": 1, "zh": "她来了。"}]])
+            client._call_api_single_plain = MagicMock(return_value=[{"id": 1, "zh": "她来了。"}])
+            state = Path(d) / "state.json"
+            fallback = set()
+            result = client.translate_blocks(blocks, "ja", True, state, fallback_indexes=fallback)
+            self.assertEqual(result, [blocks[0].text, "走吧。"])
+            self.assertEqual(fallback, {0})
+            self.assertEqual(list(client.cache.values()), ["走吧。"])
+            self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["done"], {"1": "走吧。"})
+
     def test_plain_and_batch_prompts_share_name_rules(self):
         for names in ({}, {"Ann": "安"}):
             batch = make_prompt("zh", names)
@@ -225,6 +290,40 @@ class TestParseResponse(unittest.TestCase):
 
 
 class TestTranslationClient(unittest.TestCase):
+    def test_checkpoint_language_belongs_to_unchanged_source(self):
+        from subtitle_app.translation import checkpoint_source_language
+
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d) / "movie.ja.srt"
+            source.write_text("大丈夫", encoding="utf-8")
+            state = source.with_suffix(".translate_state.json")
+            client = TranslationClient(Path(d) / "cache.json", lambda _: None)
+            with patch.object(client, "_translate_batch", return_value=[{"id": 1, "zh": "没关系"}]):
+                client.translate_blocks([SubtitleBlock(1, 0, 1, "大丈夫")], "ja", True, state)
+            self.assertEqual(checkpoint_source_language(source), "ja")
+            source.write_text("Now in English", encoding="utf-8")
+            self.assertIsNone(checkpoint_source_language(source))
+            for invalid in ([], {}, {"source_lang": "auto"}, {"source_lang": 7},
+                            {"source_lang": "ja", "originals": []}):
+                state.write_text(json.dumps(invalid), encoding="utf-8")
+                self.assertIsNone(checkpoint_source_language(source))
+
+    def test_short_word_and_acronym_are_cached_separately_in_either_order(self):
+        import hashlib
+
+        expected = {"US": "美国", "us": "我们"}
+        for order in (("US", "us"), ("us", "US")):
+            with self.subTest(order=order), tempfile.TemporaryDirectory() as d:
+                client = TranslationClient(Path(d) / "cache.json", lambda _: None)
+                old = hashlib.sha256(f"v2\n{client.model}\nbilingual\nzh\nus".encode()).hexdigest()
+                client.cache[old] = "旧版混合结果"
+                with patch.object(client, "_translate_batch", side_effect=lambda texts, *_: [
+                        {"id": 1, "zh": expected[texts[0]]}]) as translate:
+                    for word in order * 2:
+                        result = client.translate_blocks([SubtitleBlock(1, 0, 1, word)], "en", True)
+                        self.assertEqual(result, [expected[word]])
+                self.assertEqual(translate.call_count, 2)
+
     @staticmethod
     def _client(d, **kw):
         return TranslationClient(
@@ -487,6 +586,65 @@ class TestRecursionProtection(unittest.TestCase):
 class TestSharedCache(unittest.TestCase):
     """进程级共享缓存：多个 TranslationClient 共享同一内存 dict，
     写回磁盘时不再互相覆盖（并发流水线回归测试）"""
+
+    def test_invalid_cache_roots_are_backed_up_and_rebuilt(self):
+        for raw in (b"[]", b"null", b"42", b'"text"', b"{", b"\xff"):
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as d:
+                path = Path(d) / "cache.json"
+                path.write_bytes(raw)
+                events = []
+                client = TranslationClient(path, events.append)
+                self.assertEqual(client.cache, {})
+                self.assertEqual(next(path.parent.glob("*.invalid")).read_bytes(), raw)
+                self.assertTrue(any(e.get("level") == "WARNING" for e in events))
+                with patch.object(client, "_translate_batch", return_value=[{"id": 1, "zh": "你好"}]):
+                    client.translate_blocks([SubtitleBlock(1, 0, 1, "Hello")], "en", True)
+                self.assertEqual(list(json.loads(path.read_bytes()).values()), ["你好"])
+
+    def test_mixed_cache_retains_hits_and_protects_original_if_backup_fails(self):
+        from subtitle_app.local_service import local_model_name
+        from subtitle_app.srt_utils import sentence_cache_key
+        from subtitle_app.translation import remove_shared_cache_entries, shared_cache_snapshot
+
+        key = sentence_cache_key("Hello", local_model_name(), True)
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as d:
+                path = Path(d) / "cache.json"
+                raw = json.dumps({key: "你好", "null": None, "bad": [], "empty": " "}).encode()
+                path.write_bytes(raw)
+                original_open = Path.open
+
+                def open_file(file, mode="r", *args, **kwargs):
+                    if fail and mode == "xb":
+                        raise PermissionError()
+                    return original_open(file, mode, *args, **kwargs)
+
+                with patch.object(Path, "open", open_file):
+                    self.assertEqual(shared_cache_snapshot(path), {key: "你好"})
+                events = []
+                client = TranslationClient(path, events.append)
+                self.assertIn("仅使用内存" if fail else "已备份", events[0]["message"])
+                second = TranslationClient(path, events.append)
+                self.assertIs(client.cache, second.cache)
+                with patch.object(client, "_translate_batch", side_effect=AssertionError):
+                    self.assertEqual(client.translate_blocks(
+                        [SubtitleBlock(1, 0, 1, "Hello")], "en", True), ["你好"])
+                self.assertEqual(remove_shared_cache_entries(shared_cache_snapshot(path), path), 1)
+                self.assertEqual(second.cache, {})
+                second._save_cache()
+                self.assertEqual(path.read_bytes(), raw if fail else b"{}")
+
+    def test_unreadable_cache_is_not_replaced(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cache.json"
+            path.write_bytes(b'{"saved":"text"}')
+            events = []
+            with patch.object(Path, "read_bytes", side_effect=PermissionError):
+                client = TranslationClient(path, events.append)
+            client.cache["new"] = "text"
+            client._save_cache()
+            self.assertIn("仅使用内存", events[0]["message"])
+            self.assertEqual(path.read_bytes(), b'{"saved":"text"}')
 
     def test_shared_cache_share_persist_switch(self):
         # 同一路径共享同一 dict；后写回不丢先写回的条目
