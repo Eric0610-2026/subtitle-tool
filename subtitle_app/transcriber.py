@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from .checkpoints import CheckpointJournal, replay_transcript
+from .checkpoints import CheckpointJournal, TranscriptCheckpoint, TranscriptConflict, replay_transcript
 from .config import cfg
 from .srt_utils import (
     make_post_mapper, safe_stem, fmt_duration, seconds_to_srt_time,
@@ -379,15 +379,23 @@ class Transcriber:
 
     @staticmethod
     def _save_interrupted_transcript(partial_srt: Path, blocks: List[SubtitleBlock],
-                                     checkpoint_enabled: bool, post: Callable) -> None:
+                                     journal: Optional[TranscriptCheckpoint], post: Callable) -> None:
         # ── 异常时保存断点 ──
-        if checkpoint_enabled:
+        if journal:
             try:
-                Transcriber._write_partial_srt(partial_srt, blocks)
-                CheckpointJournal(partial_srt).clear()
+                try:
+                    Transcriber._write_partial_srt(journal.snapshot, blocks, before_publish=journal.check)
+                except TranscriptConflict as error:
+                    journal.separate(str(error))
+                    Transcriber._write_partial_srt(journal.snapshot, blocks, replace=False)
+                partial_srt = journal.snapshot
+                journal.saved()
+                journal.check()
+                journal.clear()
                 logger.info("异常时已保存断点: %s (%d 段)", partial_srt, len(blocks))
             except Exception as save_err:
                 logger.warning("保存断点失败: %s", save_err)
+                journal.warn(f"断点保存失败，请另存预览：{save_err}")
         # 实时事件只发送前 100 段；中断时补齐全文，仍由界面保留冻结显示。
         # 保存必须回写断点，不能生成会被下一次任务误认成品的同名 SRT。
         try:
@@ -425,11 +433,27 @@ class Transcriber:
 
             # ── 检查断点文件 ──
             partial_srt = output_dir / f"{safe_stem(video.name)}.partial.srt"
-            blocks, resume_offset = self._read_checkpoint(partial_srt, post) if checkpoint_enabled else ([], 0.0)
+            journal = (TranscriptCheckpoint(partial_srt, video, language, model_dir, post)
+                       if checkpoint_enabled else None)
+            blocks, resume_offset = [], 0.0
             try:
                 duration = self.get_duration(video, ffprobe) if ffprobe else 0.0
                 if checkpoint and checkpoint():
                     raise RuntimeError("用户停止")
+                if journal:
+                    journal.check_media()
+                    try:
+                        if journal.can_resume():
+                            saved, offset = self._read_checkpoint(partial_srt, post)
+                            journal.check()
+                            if not saved or offset <= 0 or (duration > 0 and offset > duration):
+                                journal.archive("转写断点无效或超出媒体时长")
+                            else:
+                                blocks, resume_offset = saved, offset
+                                if journal.edited:
+                                    journal.separate("转写快照曾被编辑，将按当前字幕继续转写")
+                    except TranscriptConflict as error:
+                        journal.separate(str(error))
                 if extract_audio and not is_audio:
                     weights = self._estimate_weights(duration, model_dir)
                     total_w = sum(weights.values())
@@ -494,13 +518,13 @@ class Transcriber:
                           "message": f"传递上文语境（{context_n} 句）给 Whisper",
                           "level": "INFO"})
 
-                # ── 语言检测：默认每个文件独立检测（混合语言目录不会误用）。
-                #    仅当显式开启 whisper.reuse_auto_lang 时，才复用同批首个
-                #    检测结果以跳过重复检测（适合单一语言目录）。──
+                # 开启语言复用时，仅采纳同批首次成功识别出字幕的检测结果。
                 reuse_lang = opts.get(
                     "reuse_auto_lang", getattr(cfg.whisper, "reuse_auto_lang", True))
                 if language and language != "auto":
                     transcribe_lang = language
+                elif resume_offset and journal and journal.detected:
+                    transcribe_lang = journal.detected
                 elif reuse_lang and self._cached_auto_lang:
                     transcribe_lang = self._cached_auto_lang
                     post({"type": "log",
@@ -519,12 +543,9 @@ class Transcriber:
                     if remaining_duration > 0:
                         duration = resume_offset + remaining_duration
                 detected_lang = info.language
-                if language == "auto" and reuse_lang and self._cached_auto_lang is None:
-                    self._cached_auto_lang = detected_lang
-                    post({"type": "log",
-                          "message": f"检测到视频语言：{detected_lang}（同批后续文件将复用）",
-                          "level": "INFO"})
-                elif language == "auto":
+                if journal:
+                    journal.detected = detected_lang
+                if language == "auto":
                     post({"type": "log",
                           "message": f"检测到视频语言：{detected_lang}",
                           "level": "INFO"})
@@ -535,8 +556,8 @@ class Transcriber:
                 preview = _dedupe_adjacent_blocks(blocks, limit=PREVIEW_BLOCK_LIMIT + 1)
                 if preview:
                     t_post({"type": "preview", "message": _preview_text(preview[:PREVIEW_BLOCK_LIMIT])})
-                journal = CheckpointJournal(partial_srt) if checkpoint_enabled else None
                 saved_count = 0
+                resumed_count = len(blocks)
                 for seg in segments:
                     if checkpoint and checkpoint():
                         # 公共异常处理保存 checkpoint，避免停止时重复写盘。
@@ -558,19 +579,31 @@ class Transcriber:
                             t_post({"type": "preview_append", "message": _preview_text(preview[-1:])})
                     # ── 定期写入断点文件 ──
                     if journal is not None and len(blocks) % checkpoint_interval == 0:
-                        saved_count = self._checkpoint_segments(journal, blocks, saved_count)
+                        try:
+                            saved_count = self._checkpoint_segments(journal, blocks, saved_count)
+                        except TranscriptConflict as error:
+                            journal.separate(str(error))
+                            saved_count = self._checkpoint_segments(journal, blocks, 0)
                 if checkpoint and checkpoint():
                     raise RuntimeError("用户停止")
                 finished = _finalize_transcript(blocks)
+                if not finished:
+                    # 空的语言后缀 SRT 会被重试误当作已有原稿，同时导致旧断点被清理。
+                    raise RuntimeError("未识别到有效字幕，请检查音轨或语音活动检测设置后重试")
                 # 开始转写后才出现的同名字幕可能是用户手工保存的，不能当作本次断点覆盖。
-                Transcriber._write_partial_srt(source_srt, finished, replace=False)
+                Transcriber._write_partial_srt(source_srt, finished, replace=False,
+                                               before_publish=journal.check_media if journal else None)
+                if (language == "auto" and reuse_lang and self._cached_auto_lang is None
+                        and len(blocks) > resumed_count):
+                    self._cached_auto_lang = detected_lang
                 t_post({"type": "preview", "message": _preview_text(finished)})
                 # ── 转写完成，清理断点文件 ──
                 if journal is not None:
                     try:
-                        partial_srt.unlink(missing_ok=True)
-                        journal.clear()
+                        journal.cleanup()
                         logger.debug("断点文件已清理: %s", partial_srt)
+                    except TranscriptConflict as error:
+                        journal.warn(f"{error}，已保留原断点，本轮转写已保存至 {source_srt}")
                     except OSError as error:
                         logger.warning("转写断点清理失败: %s", error)
                 t_post({"type": "progress", "percent": 100, "stage": "转写完成",
@@ -579,7 +612,7 @@ class Transcriber:
                 return source_srt, detected_lang
             except Exception:
                 if blocks:
-                    self._save_interrupted_transcript(partial_srt, blocks, checkpoint_enabled, post)
+                    self._save_interrupted_transcript(partial_srt, blocks, journal, post)
                 raise
 
     @staticmethod
@@ -598,7 +631,8 @@ class Transcriber:
                 except OSError as error:
                     logger.warning("转写增量写入失败，改存完整断点：%s", error)
         try:
-            Transcriber._write_partial_srt(journal.snapshot, blocks)
+            check = journal.check if isinstance(journal, TranscriptCheckpoint) else None
+            Transcriber._write_partial_srt(journal.snapshot, blocks, before_publish=check)
             journal.start()
             return len(blocks)
         except OSError as error:
@@ -606,7 +640,8 @@ class Transcriber:
             return 0
 
     @staticmethod
-    def _write_partial_srt(path: Path, blocks: List[SubtitleBlock], *, replace: bool = True) -> None:
+    def _write_partial_srt(path: Path, blocks: List[SubtitleBlock], *, replace: bool = True,
+                           before_publish: Optional[Callable[[], None]] = None) -> None:
         """原子写入部分 SRT 文件（用于断点续转），自动过滤空文本条目并重编号"""
         lines = []
         idx = 0
@@ -619,7 +654,7 @@ class Transcriber:
             lines.append(b.timing)
             lines.append(text)
             lines.append("")
-        atomic_write_text(path, "\n".join(lines), replace=replace)
+        atomic_write_text(path, "\n".join(lines), replace=replace, before_publish=before_publish)
 
     def get_duration(self, video: Path, ffprobe: str) -> float:
         proc = None
@@ -707,6 +742,37 @@ def _finalize_transcript(blocks: List[SubtitleBlock]) -> List[SubtitleBlock]:
     return sanitize_blocks(result, min_duration=0.001)
 
 
+def _timed_sentences(block: SubtitleBlock) -> List[SubtitleBlock]:
+    """按累计字数定位句末，并给后续每句预留至少 0.5 秒。"""
+    sentences = [s.strip() for s in split_sentences(block.text) if s.strip()]
+    if len(sentences) <= 1:
+        return [block]
+
+    duration = block.end - block.start
+    capacity = max(1, int(duration / 0.5))
+    if len(sentences) > capacity:
+        # 句子太密时均匀合并相邻句，不能把后几句挤到下一条字幕的时间内。
+        grouped = []
+        for i in range(capacity):
+            group = sentences[i * len(sentences) // capacity:(i + 1) * len(sentences) // capacity]
+            grouped.append("".join(s if s.endswith(("。", "！", "？", "．", "｡", "…")) else s + " "
+                                   for s in group).strip())
+        sentences = grouped
+
+    total_chars = sum(map(len, sentences))
+    consumed = 0
+    start = block.start
+    result = []
+    for i, sent in enumerate(sentences, 1):
+        consumed += len(sent)
+        remaining = len(sentences) - i
+        target = block.start + duration * consumed / total_chars
+        end = min(block.end - remaining * 0.5, max(start + 0.5, target)) if remaining else block.end
+        result.append(SubtitleBlock(i, start, end, sent))
+        start = end
+    return result
+
+
 def split_long_blocks(blocks: List[SubtitleBlock], max_duration: float = MAX_BLOCK_DURATION) -> List[SubtitleBlock]:
     """将时长超过 max_duration 的块按句子切分为多条。
 
@@ -714,20 +780,23 @@ def split_long_blocks(blocks: List[SubtitleBlock], max_duration: float = MAX_BLO
     强制切分时保证每段都有非空文本，避免产出只有时间轴的空字幕。
     """
     result: List[SubtitleBlock] = []
-    for block in blocks:
-        text = block.text.strip()
+    for original in blocks:
+        text = original.text.strip()
         if not text:
             continue
-        dur = block.end - block.start
-        if dur <= max_duration:
-            if text != block.text:
-                result.append(SubtitleBlock(block.index, block.start, block.end, text))
+        if original.end - original.start <= max_duration:
+            if text != original.text:
+                result.append(SubtitleBlock(original.index, original.start, original.end, text))
             else:
-                result.append(block)
+                result.append(original)
             continue
-        sents = [s.strip() for s in split_sentences(text) if s and s.strip()]
-        if len(sents) <= 1:
-            # 无法按句子切分：按字符均分到不超过 n 段，且段数不超过字符数，
+        for block in _timed_sentences(original):
+            text = block.text.strip()
+            dur = block.end - block.start
+            if dur <= max_duration:
+                result.append(block)
+                continue
+            # 分句后仍然超长：按字符均分到不超过 n 段，且段数不超过字符数，
             # 杜绝 chars_per_chunk==0 时产生空 text 的 15s 占位条。
             n = max(2, int((dur + max_duration - 0.001) // max_duration))
             # 防止短文本被切成单字符块：每段至少 2 个字符；文本过短（<=3 字符）整块保留
@@ -767,31 +836,6 @@ def split_long_blocks(blocks: List[SubtitleBlock], max_duration: float = MAX_BLO
                 if cur_start >= block.end:
                     break
             result.extend(allocated)
-            continue
-        # 按字符长度比例分配时间
-        char_lens = [max(len(s), 1) for s in sents]
-        total_chars = sum(char_lens)
-        allocated = []
-        cur_start = block.start
-        for i, sent in enumerate(sents):
-            sent = sent.strip()
-            if not sent:
-                continue
-            share = char_lens[i] / total_chars
-            raw_end = cur_start + dur * share
-            # 确保每条至少有 0.5s
-            seg_dur = max(raw_end - cur_start, 0.5)
-            seg_end = cur_start + seg_dur
-            if i == len(sents) - 1:
-                seg_end = block.end  # 最后一段用原始结束时间保证对齐
-            allocated.append(SubtitleBlock(len(result) + len(allocated) + 1,
-                                           cur_start, seg_end, sent))
-            cur_start = seg_end
-        # 如果切片后总时长不足，拉伸最后一段
-        if allocated and allocated[-1].end < block.end:
-            allocated[-1] = SubtitleBlock(allocated[-1].index, allocated[-1].start,
-                                          block.end, allocated[-1].text)
-        result.extend(allocated)
     # 重编号
     for i, b in enumerate(result):
         b.index = i + 1

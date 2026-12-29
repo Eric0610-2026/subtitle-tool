@@ -103,7 +103,7 @@ class TestEmbedTemporaryCleanup(unittest.TestCase):
                     stopped = mode == "cancel"
                     return MagicMock(returncode=0), "", ""
 
-                def verify(*args):
+                def verify(*args, **kwargs):
                     nonlocal stopped
                     stopped = mode == "cancel_after_probe"
                     return mode != "unverified", "verified"
@@ -151,6 +151,41 @@ class TestEmbedTemporaryCleanup(unittest.TestCase):
                 self.assertTrue(srt.exists())
                 self.assertEqual(trusted, mode in ("success", "fallback"))
                 self.assertEqual(output is not None, mode in ("success", "fallback", "timeout"))
+
+
+class TestCandidateIntegrity(unittest.TestCase):
+    def test_changed_candidate_never_becomes_a_verified_video(self):
+        from subtitle_app import muxer
+
+        for operation in ("embed", "convert", "strip"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                video = root / ("movie.mp4" if operation == "strip" else "movie.mkv")
+                video.write_bytes(b"original")
+                sub = root / "movie.srt"
+                sub.write_text("1\n00:00:00,000 --> 00:00:01,000\nHello\n", encoding="utf-8")
+
+                def run(cmd, *args, **kwargs):
+                    Path(cmd[-1]).write_bytes(b"x" * 2048)
+                    return MagicMock(returncode=0), "", ""
+
+                def verify(video_path, candidate, *args, **kwargs):
+                    # 探测结果属于旧内容。即使新文件也超过最小体积，也不可沿用结果。
+                    candidate.write_bytes(b"replacement" * 512)
+                    return True, "ok"
+
+                with patch.object(muxer, "_resolve_probe", return_value="probe"), \
+                        patch.object(muxer, "_probe_media", return_value=_MediaInfo(12, 1, 1, [{}])), \
+                        patch.object(muxer, "_run_ffmpeg", side_effect=run), \
+                        patch.object(muxer, "_verify_duration", side_effect=verify) as probe:
+                    if operation == "embed":
+                        result = muxer.embed_subtitles_to_video(video, sub, "mock", [].append)
+                    else:
+                        result = muxer.convert_to_mp4(video, "mock", [].append)
+                probe.assert_called_once()
+                self.assertEqual(result, (None, False))
+                self.assertEqual(video.read_bytes(), b"original")
+                self.assertCountEqual(root.iterdir(), [video, sub])
 
 
 class TestFindSiblingProbe(unittest.TestCase):
@@ -474,6 +509,40 @@ class TestExtractEmbeddedSubtitle(unittest.TestCase):
             self.assertEqual(Path(cmd[-1]).name, out.name)
             self.assertFalse(Path(cmd[-1]).exists())
 
+    def test_extract_rechecks_candidate_after_pause(self):
+        from subtitle_app.muxer import extract_embedded_subtitle
+
+        self.mock_probe.return_value = None
+        self.mock_run.side_effect = self._mock_success
+        with tempfile.TemporaryDirectory() as d:
+            video = self._video(d)
+
+            def checkpoint():
+                if self.mock_run.called:
+                    candidate = Path(self.mock_run.call_args.args[0][-1])
+                    candidate.write_bytes(b"interrupted")
+                return False
+
+            result, detail = extract_embedded_subtitle(video, "mock", [].append, stop_check=checkpoint)
+            self.mock_run.assert_called_once()
+            self.assertIsNone(result)
+            self.assertIn("更改", detail)
+            self.assertEqual(list(Path(d).iterdir()), [video])
+
+    def test_stop_during_probe_does_not_launch_extraction(self):
+        from subtitle_app.muxer import extract_embedded_subtitle
+
+        self.mock_probe.return_value = None
+        self.mock_run.side_effect = self._mock_success
+        with tempfile.TemporaryDirectory() as d:
+            video = self._video(d)
+            result, detail = extract_embedded_subtitle(
+                video, "mock", [].append, stop_check=lambda: self.mock_probe.called)
+            self.assertIsNone(result)
+            self.assertIn("停止", detail)
+            self.mock_run.assert_not_called()
+            self.assertEqual(list(Path(d).iterdir()), [video])
+
     def test_conflict_name_appends_suffix(self):
         """同名 SRT 已存在 → 使用 _extracted1.srt 避免覆盖；再冲突 → _extracted2"""
         self.mock_probe.return_value = {"index": 0, "codec_name": "srt", "language": ""}
@@ -546,6 +615,23 @@ class TestConvertToMp4(unittest.TestCase):
         proc = MagicMock()
         proc.returncode = 1
         return proc, "", "some error"
+
+    def test_mp4_with_unexported_tracks_is_published_separately(self):
+        from subtitle_app import muxer
+        for tracks, extras in ((2, 0), (1, 1)):
+            with self.subTest(tracks=tracks, extras=extras), tempfile.TemporaryDirectory() as folder:
+                video = self._video(folder, "clip.mp4")
+                source = _MediaInfo(10, 1, 1, [{"codec_name": "mov_text"}] * tracks, extras)
+                retention = muxer.SourceRetention()
+                with patch.object(muxer, "_resolve_probe", return_value="mock"), \
+                        patch.object(muxer, "_probe_media", side_effect=[source, _MediaInfo(10, 1, 1, [])]), \
+                        patch.object(muxer, "_run_ffmpeg", side_effect=self._mock_success):
+                    output, ok = muxer.convert_to_mp4(video, "mock", [].append, retention=retention)
+                self.assertTrue(ok)
+                self.assertTrue(retention.reason)
+                self.assertEqual(video.read_bytes(), b"dummy")
+                self.assertEqual(output.name, "clip_converted1.mp4")
+                self.assertEqual(output.stat().st_size, 2048)
 
     def test_next_mp4_path(self):
         """_next_mp4_path：优先同名，已存在则 _convertedN"""
@@ -642,7 +728,7 @@ class TestConvertToMp4(unittest.TestCase):
                 return self._mock_success(cmd, post, timeout)
             # 第一级：验证失败；第二级：验证通过
             verify_results = [False, True]
-            def verify_side(v, m, ff):
+            def verify_side(v, m, ff, **kwargs):
                 return verify_results.pop(0), "detail"
             with patch("subtitle_app.muxer._run_ffmpeg", side_effect=succeed_after_verify) as mock_run, \
                  patch("subtitle_app.muxer._verify_duration", side_effect=verify_side):
@@ -764,6 +850,19 @@ class TestConvertToMp4(unittest.TestCase):
                                      (None, False))
                 self.assertEqual(video.read_bytes(), b"replacement" if changed == "source" else b"dummy")
                 self.assertFalse(list(video.parent.glob("*.tmp.mp4")))
+
+    def test_strip_exception_cleans_partial_file_and_keeps_original(self):
+        from subtitle_app import muxer
+
+        with tempfile.TemporaryDirectory() as d:
+            video = self._video(d, "movie.mp4")
+            with patch.object(muxer, "_resolve_probe", return_value="probe"), \
+                    patch.object(muxer, "_probe_media", return_value=_MediaInfo(10, 1, 1, [{}])), \
+                    patch.object(muxer, "_run_ffmpeg", side_effect=self._mock_success), \
+                    patch.object(muxer, "_verify_duration", side_effect=OSError("probe failed")):
+                self.assertEqual(muxer.convert_to_mp4(video, "mock", [].append), (None, False))
+            self.assertEqual(video.read_bytes(), b"dummy")
+            self.assertEqual(list(Path(d).iterdir()), [video])
 
 if __name__ == "__main__":
     unittest.main()

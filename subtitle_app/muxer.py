@@ -63,6 +63,15 @@ def _sanitize_srt_for_mux(srt_path: Path) -> Path:
 _MKV_MIN_SIZE = 1024  # 有效 MKV 最小字节数
 
 
+def _candidate_stamp(path: Path, min_size: int) -> Optional[FileStamp]:
+    """在探测和暂停前记录候选，避免把验证结果用于已被换掉的文件。"""
+    if not path.is_file():
+        return None
+    stamp = file_stamp(path)
+    _, _, size, _ = stamp
+    return stamp if size > min_size else None
+
+
 def _find_sibling_probe(ffmpeg_bin: str) -> Optional[str]:
     """在 ffmpeg 同目录查找 ffprobe"""
     parent = Path(ffmpeg_bin).parent
@@ -86,6 +95,22 @@ class _MediaInfo:
     videos: int
     audios: int
     subtitles: list[dict]
+    other_streams: int = 0
+
+
+@dataclass
+class SourceRetention:
+    """成品是否有效与能否删除源文件是两个独立条件。"""
+    reason: str = ""
+
+    def inspect(self, source: _MediaInfo, *, extracted: bool) -> None:
+        missing = max(0, len(source.subtitles) - int(extracted))
+        reasons = []
+        if missing:
+            reasons.append(f"{missing} 条未导出的字幕轨")
+        if source.other_streams:
+            reasons.append(f"{source.other_streams} 条附件或其他流")
+        self.reason = f"原片含{'、'.join(reasons)}，已保留原片" if reasons else ""
 
 
 def _probe_media(path: Path, ffprobe_bin: Optional[str]) -> Optional[_MediaInfo]:
@@ -116,14 +141,16 @@ def _probe_media(path: Path, ffprobe_bin: Optional[str]) -> Optional[_MediaInfo]
                 pass
         return _MediaInfo(duration, sum(s["codec_type"] == "video" for s in streams),
                           sum(s["codec_type"] == "audio" for s in streams),
-                          [s for s in streams if s["codec_type"] == "subtitle"])
+                          [s for s in streams if s["codec_type"] == "subtitle"],
+                          sum(s["codec_type"] not in ("video", "audio", "subtitle") for s in streams))
     except (subprocess.TimeoutExpired, OSError, ValueError) as error:
         logger.debug("探测媒体失败 %s: %s", path, error)
         return None
 
 
 def _verify_duration(video_path: Path, output: Path, ffmpeg_bin: str,
-                     ffprobe: Optional[str] = None, *, source: Optional[_MediaInfo] = None) -> Tuple[bool, str]:
+                     ffprobe: Optional[str] = None, *, source: Optional[_MediaInfo] = None,
+                     retention: Optional[SourceRetention] = None) -> Tuple[bool, str]:
     """校验时长、音视频轨数量及目标字幕格式，任一项无法确认时必须保留原件。"""
     ffprobe = ffprobe or _resolve_probe(ffmpeg_bin)
     if not ffprobe:
@@ -149,6 +176,8 @@ def _verify_duration(video_path: Path, output: Path, ffmpeg_bin: str,
             f"输出时长 {out_dur:.1f}s，源 {src_dur:.1f}s "
             f"({ratio*100:.0f}%)，偏差超过 {tolerance:.2f}s，保留原文件"
         )
+    if retention is not None:
+        retention.inspect(source, extracted=output.suffix.lower() == ".mp4")
     return True, f"时长验证通过：{out_dur:.1f}s/{src_dur:.1f}s ({ratio*100:.0f}%)"
 
 
@@ -265,7 +294,8 @@ def _publish_mkv(candidate: Path, target: Path) -> Path:
 
 def embed_subtitles_to_video(video_path: Path, srt_path: Path, ffmpeg_bin: str, post: Callable,
                              register_proc=None, unregister_proc=None, stop_check=None, *,
-                             keep_unverified: bool = True) -> Tuple[Optional[Path], bool]:
+                             keep_unverified: bool = True,
+                             retention: Optional[SourceRetention] = None) -> Tuple[Optional[Path], bool]:
     """只把验证通过的成品发布为正式 MKV。手动任务可另留未通过的候选供排查。"""
     if not video_path.is_file() or not srt_path.is_file() or (stop_check and stop_check()):
         return None, False
@@ -295,19 +325,20 @@ def embed_subtitles_to_video(video_path: Path, srt_path: Path, ffmpeg_bin: str, 
                 else:
                     post({"type": "log", "message": f"内嵌字幕到 {target.name}...", "level": "INFO"})
                 result = _run_ffmpeg(cmd, post, cfg.translation.embed_timeout, register_proc, unregister_proc)
+                stamp = _candidate_stamp(candidate, _MKV_MIN_SIZE)
                 if stop_check and stop_check():
                     return None, False
                 process_ok = result is not None and result[0].returncode == 0
                 if result is not None and not process_ok:
                     _log_ffmpeg_error(post, " ".join(cmd), result[0], result[2])
-                if not candidate.is_file() or candidate.stat().st_size <= _MKV_MIN_SIZE:
+                if stamp is None:
                     if result is not None and not process_ok and not retry:
                         _cleanup_file(candidate)
                         continue
                     return None, False
 
                 if process_ok:
-                    trusted, detail = _verify_duration(video_path, candidate, ffmpeg_bin)
+                    trusted, detail = _verify_duration(video_path, candidate, ffmpeg_bin, retention=retention)
                 else:
                     trusted, detail = False, "ffmpeg 未正常完成，保留原文件"
                 post({"type": "log", "message": detail, "level": "INFO" if trusted else "WARNING"})
@@ -317,6 +348,7 @@ def embed_subtitles_to_video(video_path: Path, srt_path: Path, ffmpeg_bin: str, 
                     target = target.with_name(f"{target.stem}_unverified.mkv")
                 if stop_check and stop_check():
                     return None, False
+                require_unchanged({candidate: stamp})
                 output = _publish_mkv(candidate, target)
                 label = "内嵌字幕完成" if trusted else "未验证的 MKV 仅供检查"
                 post({"type": "log", "message": f"{label}：{output.name}", "level": "INFO" if trusted else "WARNING"})
@@ -384,11 +416,15 @@ def extract_embedded_subtitle(video_path: Path, ffmpeg_bin: str, post: Callable,
     仅提取第一个（默认）字幕流；图像字幕（PGS/VobSub 等）无法转为文本 SRT，
     会以失败返回并说明原因。
     """
-    if not video_path.exists():
+    if not video_path.is_file():
         return None, "视频文件不存在"
+    if stop_check and stop_check():
+        return None, "已停止提取"
 
     ffprobe = _resolve_probe(ffmpeg_bin)
     stream_info = _probe_first_sub_stream(ffprobe, video_path)
+    if stop_check and stop_check():
+        return None, "已停止提取"
     if stream_info is None:
         # 探测失败或没有 ffprobe：仍尝试直接提取，让 ffmpeg 给出最终判断
         post({"type": "log",
@@ -429,10 +465,12 @@ def extract_embedded_subtitle(video_path: Path, ffmpeg_bin: str, post: Callable,
             _log_ffmpeg_error(post, " ".join(cmd), proc, stderr)
             return None, "提取失败，请查看日志"
         try:
+            stamp = file_stamp(candidate)
             if not any(block.text.strip() for block in parse_srt(candidate)):
                 return None, "提取失败，未生成有效字幕"
             if stop_check and stop_check():
                 return None, "已停止提取"
+            require_unchanged({candidate: stamp})
             publish_new_file(candidate, out_srt)
         except (OSError, ValueError, RuntimeError) as error:
             return None, f"提取失败：{error}"
@@ -477,7 +515,7 @@ def _next_mp4_path(video_path: Path) -> Path:
 
 def _strip_mp4_subs(video_path: Path, ffmpeg_bin: str, post: Callable,
                     register_proc=None, unregister_proc=None, stop_check=None, *,
-                    required: dict[Path, FileStamp]) -> Tuple[Optional[Path], bool]:
+                    required: dict[Path, FileStamp], retention: SourceRetention) -> Tuple[Optional[Path], bool]:
     """源已是 MP4：若带内嵌字幕（mov_text 等），重封装为无字幕 MP4 并原子替换原文件。
 
     返回 (video_path, True)：替换成功且时长验证通过（原文件已为无字幕版本）；
@@ -486,6 +524,8 @@ def _strip_mp4_subs(video_path: Path, ffmpeg_bin: str, post: Callable,
     """
     ffprobe = _resolve_probe(ffmpeg_bin)
     source = _probe_media(video_path, ffprobe)
+    if stop_check and stop_check():
+        return None, False
     if not source or not source.videos:
         post({"type": "log", "message": "无法确认 MP4 的音视频及字幕轨，已保留原文件", "level": "WARNING"})
         return None, False
@@ -502,56 +542,61 @@ def _strip_mp4_subs(video_path: Path, ffmpeg_bin: str, post: Callable,
         if stop_check and stop_check():
             return None, False
         temp = _temporary_output(video_path.parent, ".nostsub.tmp.mp4")
-        cmd = _build_mp4_cmd(ffmpeg_bin, video_path, temp, vcodec, acodec)
-        cmd_str = " ".join(str(a) for a in cmd)
-        post({"type": "log", "message": f"去除内嵌字幕（{desc}）...", "level": "INFO"})
+        try:
+            cmd = _build_mp4_cmd(ffmpeg_bin, video_path, temp, vcodec, acodec)
+            post({"type": "log", "message": f"去除内嵌字幕（{desc}）...", "level": "INFO"})
+            result = _run_ffmpeg(cmd, post, timeout, register_proc, unregister_proc,
+                                 timeout_msg=f"去字幕转换超时（ffmpeg 超过 {timeout}s）")
+            if result is None:
+                continue
 
-        result = _run_ffmpeg(cmd, post, timeout, register_proc, unregister_proc,
-                             timeout_msg=f"去字幕转换超时（ffmpeg 超过 {timeout}s）")
-        if result is None:
-            _cleanup_file(temp)
-            continue
+            proc, _, stderr = result
+            stamp = _candidate_stamp(temp, _MP4_MIN_SIZE)
+            if stop_check and stop_check():
+                return None, False
+            if proc.returncode != 0 or stamp is None:
+                _log_ffmpeg_error(post, " ".join(cmd), proc, stderr)
+                continue
 
-        proc, _, stderr = result
-        if proc.returncode == 0 and temp.exists() and temp.stat().st_size > _MP4_MIN_SIZE:
             ok, detail = _verify_duration(video_path, temp, ffmpeg_bin, ffprobe, source=source)
             post({"type": "log", "message": f"{desc}输出 {temp.name} | {detail}",
                   "level": "WARNING" if not ok else "INFO"})
-            if ok:
-                try:
-                    if stop_check and stop_check():
-                        _cleanup_file(temp)
-                        return None, False
-                    require_unchanged(required)
-                    os.replace(temp, video_path)
-                except (OSError, RuntimeError) as e:
-                    post({"type": "log",
-                          "message": f"替换原文件失败: {e}（保留原文件）", "level": "WARNING"})
-                    _cleanup_file(temp)
-                    return None, False
-                post({"type": "log",
-                      "message": f"✅ 已移除内嵌字幕并替换原文件: {video_path.name}", "level": "INFO"})
-                return video_path, True
-            # 时长验证失败：继续降级尝试（重编码可能修复容器兼容问题）
-            post({"type": "log", "message": "时长验证未通过，尝试更高兼容性转换...", "level": "WARNING"})
-        else:
-            _log_ffmpeg_error(post, cmd_str, proc, stderr)
-        _cleanup_file(temp)
+            if not ok:
+                post({"type": "log", "message": "时长验证未通过，尝试更高兼容性转换...", "level": "WARNING"})
+                continue
+            if stop_check and stop_check():
+                return None, False
+            require_unchanged({**required, temp: stamp})
+            retention.inspect(source, extracted=True)
+            if retention.reason:
+                output = _next_mp4_path(video_path)
+                publish_new_file(temp, output)
+                return output, True
+            os.replace(temp, video_path)
+        except (OSError, RuntimeError) as error:
+            post({"type": "log", "message": f"去字幕转换失败: {error}（保留原文件）", "level": "WARNING"})
+            return None, False
+        finally:
+            _cleanup_file(temp)
+        post({"type": "log",
+              "message": f"✅ 已移除内嵌字幕并替换原文件: {video_path.name}", "level": "INFO"})
+        return video_path, True
     return None, False
 
 
 def convert_to_mp4(video_path: Path, ffmpeg_bin: str, post: Callable,
                    register_proc=None, unregister_proc=None, stop_check=None, *,
-                   required: Optional[dict[Path, FileStamp]] = None) -> Tuple[Optional[Path], bool]:
+                   required: Optional[dict[Path, FileStamp]] = None,
+                   retention: Optional[SourceRetention] = None) -> Tuple[Optional[Path], bool]:
     """将视频（通常是 MKV）转换为 MP4，仅保留视频/音频流（不带字幕）。
 
     返回 (mp4_path, is_trustworthy)：
     - mp4_path: MP4 路径；None 表示完全失败
-    - is_trustworthy: True 表示时长验证通过，可以安全删除原文件；
+    - is_trustworthy: True 表示成品验证通过，清理原片还须检查 retention.reason；
                       False 表示异常（时长不符或无法验证），严禁删除原文件
 
     源文件本身就是 .mp4 时走 _strip_mp4_subs：无内嵌字幕则跳过，直接返回
-    (video_path, True)；带内嵌字幕则去字幕重封装并替换原文件，同样返回
+    (video_path, True)；带未导出轨道时另存，否则去字幕重封装并替换原文件，返回
     (video_path, True)。调用方在删除前必须确认 mp4 与源不是同一文件
     （防止误删用户原文件）。
 
@@ -562,13 +607,14 @@ def convert_to_mp4(video_path: Path, ffmpeg_bin: str, post: Callable,
     每级成功后都做时长验证；验证失败则继续下一级尝试（重编码可能修复
     容器兼容问题），全部尝试完仍无有效输出才算失败。
     """
-    if not video_path.exists():
+    if not video_path.is_file() or (stop_check and stop_check()):
         return None, False
     if video_path.suffix.lower() == ".mp4":
         # 提取后原地去字幕前，确认提取的外挂和原视频仍然是同一份文件。
         required = {video_path: file_stamp(video_path), **(required or {})}
         return _strip_mp4_subs(video_path, ffmpeg_bin, post,
-                               register_proc, unregister_proc, stop_check, required=required)
+                               register_proc, unregister_proc, stop_check, required=required,
+                               retention=retention or SourceRetention())
 
     mp4_path = _next_mp4_path(video_path)
 
@@ -580,7 +626,7 @@ def convert_to_mp4(video_path: Path, ffmpeg_bin: str, post: Callable,
 
     try:
         with tempfile.TemporaryDirectory(prefix=".subtitle_mp4_", dir=mp4_path.parent) as work_dir:
-            best_path = None
+            best_path = best_stamp = None
             trustworthy = False
             for attempt, (vcodec, acodec, desc, timeout) in enumerate(attempts, 1):
                 if stop_check and stop_check():
@@ -598,16 +644,19 @@ def convert_to_mp4(video_path: Path, ffmpeg_bin: str, post: Callable,
                     continue
 
                 proc, _, stderr = result
-                if proc.returncode != 0 or not candidate.exists() or candidate.stat().st_size <= _MP4_MIN_SIZE:
+                stamp = _candidate_stamp(candidate, _MP4_MIN_SIZE)
+                if stop_check and stop_check():
+                    return None, False
+                if proc.returncode != 0 or stamp is None:
                     _log_ffmpeg_error(post, " ".join(cmd), proc, stderr)
                     _cleanup_file(candidate)
                     continue
 
-                trustworthy, detail = _verify_duration(video_path, candidate, ffmpeg_bin)
+                trustworthy, detail = _verify_duration(video_path, candidate, ffmpeg_bin, retention=retention)
                 post({"type": "log", "message": f"第 {attempt} 次尝试输出 {mp4_path.name} | {detail}",
                       "level": "INFO" if trustworthy else "WARNING"})
                 _cleanup_file(best_path)
-                best_path = candidate
+                best_path, best_stamp = candidate, stamp
                 if trustworthy:
                     break
                 if attempt < len(attempts):
@@ -616,8 +665,9 @@ def convert_to_mp4(video_path: Path, ffmpeg_bin: str, post: Callable,
 
             if best_path is None or (stop_check and stop_check()):
                 return None, False
+            require_unchanged({best_path: best_stamp})
             publish_new_file(best_path, mp4_path)
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         post({"type": "log", "message": f"保存转换结果失败: {exc}（保留原文件）", "level": "WARNING"})
         return None, False
 

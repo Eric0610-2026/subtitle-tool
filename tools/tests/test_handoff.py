@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """下载器导入协议的无界面单元测试。"""
+from contextlib import closing
 import json
+import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,10 +14,29 @@ from subtitle_app import desktop_backend
 from subtitle_app.handoff import (
     MAX_HANDOFF_PATHS,
     decode_handoff_request,
+    queue_video_history,
 )
 
 
 class TestHandoffProtocol(unittest.TestCase):
+    def test_completed_video_can_wait_for_offline_downloader(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"MISSAV_TEST_HOME": ""}):
+            root = Path(directory)
+            work = root / "subtilttle tool"
+            source, output = root / "样片.ts", root / "样片.mkv"
+            downloader = root / "missav-downloader"
+            queue_video_history(work, source, source)
+            self.assertFalse(downloader.exists())
+            (downloader / "missav_app").mkdir(parents=True)
+            (downloader / "missav_app" / "download_history.py").touch()
+            with patch("subtitle_app.handoff.time.time", side_effect=[100, 200, 150]):
+                queue_video_history(work, source, source)
+                queue_video_history(work, source, output)
+                queue_video_history(work, source, source)
+            with closing(sqlite3.connect(downloader / "logs" / "download-history.sqlite3")) as db:
+                self.assertEqual(db.execute("SELECT * FROM subtitle_imports").fetchall(),
+                                 [(str(source), str(output), 200)])
+
     def test_accepts_valid_media_request(self):
         request = json.dumps({
             "action": "add_media",

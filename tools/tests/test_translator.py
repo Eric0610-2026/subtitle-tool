@@ -243,6 +243,42 @@ class TestEmbedCancellation(unittest.TestCase):
                 if mode == "media":
                     self.assertEqual(self.media.read_bytes(), b"new original")
 
+    def test_changed_output_at_post_embed_checkpoint_keeps_all_sources(self):
+        from subtitle_app.srt_utils import IGNORE_FILE
+
+        self.opts["pause_before_embed"] = False
+        for changed in ("video", "subtitle"):
+            with self.subTest(changed=changed):
+                _make_srt(self.source)
+                self.media.write_bytes(b"original video")
+                self.posts.clear()
+                mkv = self.root / "movie.mkv"
+                changed_path = None
+                swapped = False
+
+                def embed(video, subtitle, *args, **kwargs):
+                    nonlocal changed_path
+                    mkv.write_bytes(b"verified")
+                    changed_path = mkv if changed == "video" else subtitle
+                    return mkv, True
+
+                def checkpoint():
+                    nonlocal swapped
+                    if changed_path and not swapped:
+                        changed_path.write_bytes(b"new external edits")
+                        swapped = True
+                    return False
+
+                self.opts["_is_stopped"] = checkpoint
+                with patch("subtitle_app.translator.embed_subtitles_to_video", side_effect=embed), \
+                        self.assertRaisesRegex(RuntimeError, "停止清理"):
+                    self.run_translation()
+                self.assertEqual(changed_path.read_bytes(), b"new external edits")
+                self.assertTrue(self.source.exists())
+                self.assertEqual(self.media.read_bytes(), b"original video")
+                self.assertFalse((self.root / IGNORE_FILE).exists())
+                self.assertFalse(any(e["type"] in {"file_completed", "output_path"} for e in self.posts))
+
     def test_subtitle_input_embeds_only_with_verified_output_and_backups(self):
         from subtitle_app.translator import translate_only
         from subtitle_app.srt_utils import IGNORE_FILE, load_json
@@ -422,6 +458,26 @@ class TestTranslateOnlyWithTranslation(unittest.TestCase):
 
         return posts, mocks
 
+    def test_chinese_to_foreign_keeps_source_only_in_bilingual_output(self):
+        from subtitle_app.translator import translate_only
+        from subtitle_app.srt_utils import parse_srt
+
+        for lang, text in (("en", "Hello"), ("ja", "今日は")):
+            for only in (False, True):
+                with self.subTest(lang=lang, only=only), tempfile.TemporaryDirectory() as folder:
+                    root = Path(folder)
+                    audio = root / "sample.wav"
+                    audio.touch()
+                    source = _make_srt(root / "sample.zh.srt", [_make_block(text="你好")])
+                    opts = dict(work_dir=folder, language="zh", target_lang=lang, translation_only=only)
+                    with patch("subtitle_app.translator._translate_cues", return_value=([text], set(), 0)), \
+                            patch("subtitle_app.translator.to_simplified") as simplify:
+                        translate_only(source, root, audio, 1, 1, opts, [].append)
+                    simplify.assert_not_called()
+                    block, = parse_srt(audio.with_suffix(".srt"))
+                    self.assertEqual(block.text, text if only else "你好\n" + text)
+                    self.assertEqual(block.timing, parse_srt(source)[0].timing)
+
     def test_chinese_conversion_skips_model_and_writes_once(self):
         """无需翻译时，不启动模型，简体转换完成后只写一次临时字幕。"""
         from subtitle_app.srt_utils import write_srt
@@ -530,8 +586,9 @@ class TestTranslateOnlyWithTranslation(unittest.TestCase):
                 write_srt(source, blocks, [b.text for b in blocks])
                 original = source.read_bytes()
                 transcript = root / "test.en.partial.srt"
+                write_srt(transcript, blocks[:1], ["Edited transcript"])
+                original_snapshot = transcript.read_bytes()
                 if collision:
-                    write_srt(transcript, blocks[:1], ["Unfinished transcription"])
                     journal = CheckpointJournal(transcript)
                     journal.start()
                     journal.append({"count": 1, "tail_ms": 1000, "segments": [[1000, 2000, "More"]]})
@@ -566,11 +623,14 @@ class TestTranslateOnlyWithTranslation(unittest.TestCase):
                 state = root / "test.en.translate_state.json"
                 self.assertTrue(state.exists())
                 partial = Path(next(e["path"] for e in events if e["type"] == "output_path"))
+                self.assertTrue(partial.name.endswith(".translated.partial.srt"))
+                self.assertEqual(transcript.read_bytes(), original_snapshot)
+                preview = next(e for e in events if e.get("partial"))
+                self.assertEqual(Path(preview["source_path"]), partial)
+                self.assertEqual(preview["message"], partial.read_text(encoding="utf-8-sig"))
                 if collision:
                     self.assertNotEqual(partial, transcript)
                     self.assertEqual((transcript.read_bytes(), journal.path.read_bytes()), saved)
-                else:
-                    self.assertEqual(partial, transcript)
                 self.assertEqual(len(parse_srt(partial)), 2)
                 self.assertIn("你好", partial.read_text(encoding="utf-8"))
 
@@ -581,11 +641,10 @@ class TestTranslateOnlyWithTranslation(unittest.TestCase):
                     translate_only(source, root, video, 0, 1, opts, events.append)
                 self.assertEqual(retry.call_args.args[0], ["World"])
                 self.assertFalse(state.exists())
+                self.assertEqual(transcript.read_bytes(), original_snapshot)
+                self.assertTrue(partial.exists())
                 if collision:
-                    self.assertTrue(partial.exists())
                     self.assertEqual((transcript.read_bytes(), journal.path.read_bytes()), saved)
-                else:
-                    self.assertFalse(partial.exists())
                 bump.assert_called_once()
                 self.assertIn("世界", (root / "test.srt").read_text(encoding="utf-8"))
 
@@ -804,20 +863,35 @@ class TestTranslateOnlyWithTranslation(unittest.TestCase):
         run(names={"zh": {"ぬね": "甲名"}, "en": {"ぬね": "Nune"}})
         self.assertEqual(captured["kwargs"]["name_translations"], {"ぬね": "甲名"})
 
-    def test_mkv_embed_success_and_fallback(self):
+    @patch("subtitle_app.translator.queue_video_history")
+    def test_mkv_embed_success_and_fallback(self, history):
         """MKV 内嵌成功路径；失败 → 回退外挂 SRT"""
+        video = self.d / "test.mp4"
+        mkv = self.d / "test.mkv"
+        mkv.touch()
         posts, mocks = self._run(srt_texts=["Hello", "World"], mkv_ok=True)
         mocks["embed_subtitles_to_video"].assert_called_once()
         # 应有 output_path 消息
         outputs = [p for p in posts if p["type"] == "output_path"]
         self.assertGreater(len(outputs), 0)
+        self.assertEqual(Path(outputs[-1]["path"]), mkv)
+        history.assert_called_once_with(self.d, video, mkv)
+        history.reset_mock()
         # MKV 内嵌失败 → 回退外挂 SRT
         posts, mocks = self._run(srt_texts=["Hello", "World"], mkv_ok=False)
+        history.assert_called_once_with(self.d, video, video)
         mocks["embed_subtitles_to_video"].assert_called_once()
         outputs = [p for p in posts if p["type"] == "output_path"]
         self.assertGreater(len(outputs), 0)
         # 输出路径应该是 .srt 文件
         self.assertTrue(outputs[-1]["path"].endswith(".srt"))
+
+    @patch("subtitle_app.translator.queue_video_history", side_effect=OSError("不可写"))
+    def test_history_failure_does_not_fail_subtitles(self, history):
+        posts, _ = self._run()
+        history.assert_called_once()
+        self.assertTrue(any(p.get("level") == "WARNING" and "下载历史" in p["message"] for p in posts))
+        self.assertEqual([p["path"] for p in posts if p["type"] == "file_completed"], [str(self.d / "test.mp4")])
 
     def test_state_path_passed_and_cleaned_for_first_run_and_resume(self):
         """首次翻译也必须传入断点路径；续翻提示与成功清理均保留。"""
@@ -842,7 +916,8 @@ class TestTranslateOnlyWithTranslation(unittest.TestCase):
 class TestPassthroughOutputAndProgress(unittest.TestCase):
     """不翻译时的字幕输出与完成记录。"""
 
-    def test_passthrough_output_and_progress(self):
+    @patch("subtitle_app.translator.queue_video_history")
+    def test_passthrough_output_and_progress(self, history):
         from subtitle_app.srt_utils import IGNORE_FILE, parse_srt, parse_srt_text
         from subtitle_app.translator import translate_only
         for suffix in (".mp3", ".mp4"):
@@ -867,6 +942,7 @@ class TestPassthroughOutputAndProgress(unittest.TestCase):
                                  ["Hello world", "This is a test"])
                 data = json.loads((root / IGNORE_FILE).read_text(encoding="utf-8"))
                 self.assertIn(str(item.resolve()), data["done"])
+                history.assert_not_called()
 
     def test_record_progress_concurrent_no_lost_update(self):
         """回归：并行线程同时记录进度 → 不抛异常、全部条目保留（无丢失更新）"""

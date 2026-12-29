@@ -245,6 +245,21 @@ class TestSplitLongBlocks(unittest.TestCase):
         self.assertGreaterEqual(len(out), 2)
         self.assertTrue(all(b.text.strip() for b in out))
 
+    def test_dense_and_unbalanced_sentences_stay_within_the_original_timeline(self):
+        for text in ("".join(f"第{i}句。" for i in range(50)),
+                     " ".join(f"Line {i}." for i in range(50)),
+                     "这是一条很长的字幕" * 17 + "。好。嗯。是。",
+                     "好。嗯。是。" + "这是一条很长的字幕" * 17 + "。"):
+            with self.subTest(text=text[:15]):
+                original = SubtitleBlock(1, 10.125, 26.125, text)
+                out = split_long_blocks([original])
+                self.assertEqual(out[0].start, original.start)
+                self.assertEqual(out[-1].end, original.end)
+                self.assertEqual([b.index for b in out], list(range(1, len(out) + 1)))
+                self.assertTrue(all(a.end == b.start for a, b in zip(out, out[1:])))
+                self.assertTrue(all(0.5 <= b.end - b.start <= MAX_BLOCK_DURATION for b in out))
+                self.assertEqual((" " if " " in text else "").join(b.text for b in out), text)
+
 
 class TestTranscribeVideoBasic(unittest.TestCase):
     """transcribe_video 基础流程"""
@@ -364,6 +379,59 @@ class TestTranscribeVideoBasic(unittest.TestCase):
                 self.assertEqual([block.text for block in parse_srt(result)], ["New transcript."])
                 self.assertFalse(checkpoint.exists())
 
+    def test_empty_transcript_does_not_block_retry_or_seed_language(self):
+        from subtitle_app.srt_utils import find_existing_subtitle
+
+        for mode in ("empty", "blank", "trim_failed"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                video = root / "test.wav"
+                video.touch()
+                partial = root / "test.partial.srt"
+                saved = [SubtitleBlock(1, 0, 1, "Saved progress.")]
+                if mode == "trim_failed":
+                    Transcriber._write_partial_srt(partial, saved)
+                events = []
+                opts = {**self.base_opts, "post": events.append, "extract_audio": False,
+                        "_ffprobe": None, "_ffmpeg": None, "reuse_auto_lang": True}
+                model = MagicMock()
+                model.transcribe.side_effect = [
+                    (iter([SimpleNamespace(start=0, end=1, text=" \t ")] if mode == "blank" else []),
+                     SimpleNamespace(language="en")),
+                    (iter([SimpleNamespace(start=0, end=1, text="こんにちは")]),
+                     SimpleNamespace(language="ja")),
+                ]
+                t = Transcriber()
+                with patch.object(t, "load_whisper_model", return_value=model):
+                    with self.assertRaisesRegex(RuntimeError, "未识别到有效字幕"):
+                        t.transcribe_video(video, root, opts)
+                    self.assertIsNone(find_existing_subtitle(video))
+                    self.assertIsNone(t._cached_auto_lang)
+                    self.assertFalse(any(e.get("stage") == "转写完成" for e in events))
+                    if mode == "trim_failed":
+                        self.assertEqual(parse_srt(partial), saved)
+                    result, lang = t.transcribe_video(video, root, opts)
+                self.assertIsNone(model.transcribe.call_args.kwargs["language"])
+                self.assertEqual((lang, t._cached_auto_lang), ("ja", "ja"))
+                self.assertEqual(parse_srt(result), [SubtitleBlock(1, 0, 1, "こんにちは")])
+
+    def test_silent_tail_after_resume_preserves_saved_transcript(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            saved = [SubtitleBlock(1, 0, 1, "Saved progress.")]
+            partial = root / "test.partial.srt"
+            Transcriber._write_partial_srt(partial, saved)
+            model = MagicMock()
+            model.transcribe.return_value = (iter([]), SimpleNamespace(language="en"))
+            with patch.object(self.t, "load_whisper_model", return_value=model), \
+                    patch.object(self.t, "_trim_for_resume", return_value=(root / "trim.wav", 1)):
+                result, _ = self.t.transcribe_video(root / "test.wav", root, {
+                    **self.base_opts, "extract_audio": False, "_ffprobe": None, "reuse_auto_lang": True,
+                })
+            self.assertEqual(parse_srt(result), saved)
+            self.assertFalse(partial.exists())
+            self.assertIsNone(self.t._cached_auto_lang)
+
     def test_stop_and_segment_error_save_checkpoint_once(self):
         from subtitle_app.srt_utils import parse_srt
 
@@ -394,6 +462,7 @@ class TestTranscribeVideoBasic(unittest.TestCase):
                         t.transcribe_video(video, Path(d),
                                            {**self.base_opts, "extract_audio": False})
                 write.assert_called_once()
+                self.assertIsNone(t._cached_auto_lang)
                 saved = parse_srt(Path(d) / "test.partial.srt")
                 self.assertEqual([block.text for block in saved], ["Saved progress."])
                 self.assertEqual(saved[0].end, 1.0)
@@ -461,6 +530,129 @@ class TestTranscribeVideoBasic(unittest.TestCase):
                     restored, offset = Transcriber._read_checkpoint(path, self.post)
                     self.assertEqual(restored, blocks)
                     self.assertEqual(offset, 3)
+
+    def test_external_checkpoint_edits_survive_append_stop_and_cleanup(self):
+        for target in ("snapshot", "delta", "meta"):
+            for finish in ("append", "stop", "success"):
+                with self.subTest(target=target, finish=finish), tempfile.TemporaryDirectory() as d:
+                    root = Path(d)
+                    video = root / "test.wav"
+                    video.touch()
+                    partial = root / "test.partial.srt"
+                    paths = {"snapshot": partial, "delta": CheckpointJournal(partial).path,
+                             "meta": root / "test.partial.srt.meta.json"}
+                    events = []
+                    expected = {}
+
+                    def segments():
+                        yield SimpleNamespace(start=0, end=1, text="First.")
+                        replacement = root / "edit.tmp"
+                        replacement.write_bytes(b"manual change")
+                        replacement.replace(paths[target])
+                        expected.update((p, p.read_bytes()) for p in paths.values())
+                        if finish == "append":
+                            yield SimpleNamespace(start=1, end=2, text="Second.")
+                        if finish != "success":
+                            raise RuntimeError("stop here")
+
+                    model = MagicMock()
+                    model.transcribe.return_value = segments(), SimpleNamespace(language="en")
+                    opts = {**self.base_opts, "post": events.append, "extract_audio": False,
+                            "_ffprobe": None, "checkpoint_interval": 1}
+                    with patch.object(self.t, "load_whisper_model", return_value=model):
+                        if finish == "success":
+                            result, _ = self.t.transcribe_video(video, root, opts)
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "stop here"):
+                                self.t.transcribe_video(video, root, opts)
+                            result = Path([e for e in events if e.get("source_path")][-1]["source_path"])
+                    self.assertNotEqual(result, partial)
+                    self.assertEqual([b.text for b in parse_srt(result)],
+                                     ["First.", "Second."] if finish == "append" else ["First."])
+                    self.assertTrue(any(e.get("level") == "WARNING" and "已保留" in e["message"]
+                                        for e in events))
+                    self.assertEqual({p: p.read_bytes() for p in paths.values()}, expected)
+
+    def test_checkpoint_binds_source_language_model_and_duration(self):
+        for case in ("same", "edited", "replaced", "language", "model", "too_short"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                video = root / "test.wav"
+                video.write_bytes(b"AAA")
+                partial = root / "test.partial.srt"
+                meta = root / "test.partial.srt.meta.json"
+                events = []
+                opts = {**self.base_opts, "post": events.append, "extract_audio": False}
+
+                def interrupted():
+                    yield SimpleNamespace(start=0, end=9, text="Old.")
+                    raise RuntimeError("interrupted")
+
+                model = MagicMock()
+                model.transcribe.return_value = interrupted(), SimpleNamespace(language="ja")
+                t = Transcriber()
+                with patch.object(t, "load_whisper_model", return_value=model), \
+                        patch.object(t, "get_duration", return_value=10):
+                    with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                        t.transcribe_video(video, root, opts)
+                original = partial.read_bytes()
+                self.assertTrue(meta.exists())
+                if case == "replaced":
+                    other = root / "new.wav"
+                    other.write_bytes(b"BBB")
+                    other.replace(video)
+                elif case == "edited":
+                    partial.write_bytes(original.replace(b"Old.", b"Manually edited."))
+                elif case == "language":
+                    opts["language"] = "en"
+                elif case == "model":
+                    opts["model_dir"] = "changed-model"
+                model.transcribe.return_value = (
+                    iter([SimpleNamespace(start=0, end=1, text="New.")]), SimpleNamespace(language="ja"))
+                t = Transcriber()
+                t._cached_auto_lang = "fr"
+                with patch.object(t, "load_whisper_model", return_value=model), \
+                        patch.object(t, "get_duration", return_value=5 if case == "too_short" else 10), \
+                        patch.object(t, "_trim_for_resume", return_value=(root / "trim.wav", 9)) as trim:
+                    result, _ = t.transcribe_video(video, root, opts)
+                self.assertEqual(partial.exists(), case == "edited")
+                self.assertEqual(meta.exists(), case == "edited")
+                args = model.transcribe.call_args.kwargs
+                if case in ("same", "edited"):
+                    trim.assert_called_once()
+                    text = "Manually edited." if case == "edited" else "Old."
+                    self.assertEqual(args["initial_prompt"], text)
+                    self.assertEqual(args["language"], "ja")
+                    self.assertEqual([b.text for b in parse_srt(result)], [text, "New."])
+                    if case == "edited":
+                        self.assertEqual(parse_srt(partial)[0].text, text)
+                else:
+                    trim.assert_not_called()
+                    self.assertIsNone(args["initial_prompt"])
+                    self.assertEqual([b.text for b in parse_srt(result)], ["New."])
+                    archived = list(root.glob("转写断点备份-*/test.partial.srt"))
+                    self.assertEqual([p.read_bytes() for p in archived], [original])
+                    self.assertTrue(archived[0].with_name(meta.name).exists())
+
+    def test_replaced_media_during_transcription_does_not_publish_a_stale_source(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            video = root / "test.wav"
+            video.write_bytes(b"old media")
+
+            def segments():
+                yield SimpleNamespace(start=0, end=1, text="Old transcript.")
+                video.write_bytes(b"changed media")
+
+            model = MagicMock()
+            model.transcribe.return_value = segments(), SimpleNamespace(language="en")
+            with patch.object(self.t, "load_whisper_model", return_value=model):
+                with self.assertRaisesRegex(RuntimeError, "文件已更改"):
+                    self.t.transcribe_video(video, root, {**self.base_opts, "extract_audio": False,
+                                                          "_ffprobe": None})
+            self.assertFalse((root / "test.en.srt").exists())
+            self.assertTrue((root / "test.partial.srt.meta.json").exists())
+            self.assertEqual(parse_srt(root / "test.partial.srt")[0].text, "Old transcript.")
 
     def test_invalid_delta_preserves_previous_complete_record(self):
         with tempfile.TemporaryDirectory() as d:

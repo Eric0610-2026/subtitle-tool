@@ -321,6 +321,125 @@ class TestDesktopRegressions(unittest.TestCase):
         self.assertEqual(path.read_bytes(), b"original")
         self.assertEqual(list(self.root.glob("*.tmp")), [])
 
+    def test_preview_save_protects_external_edits_and_refreshes_revision(self):
+        path = self.root / "lesson.srt"
+        path.write_bytes(b"one")
+        first = self.backend.preview(str(path))
+        saved = self.backend.save_preview(str(path), "two", first["revision"])
+        self.assertNotEqual(saved["revision"], first["revision"])
+        self.assertEqual(self.backend.save_preview(str(path), "stale", first["revision"]), {"conflict": True})
+        self.assertEqual(path.read_bytes(), b"two")
+        self.backend.save_preview(str(path), "three", saved["revision"])
+        self.assertEqual(path.read_bytes(), b"three")
+        latest = self.backend.preview(str(path))
+        path.write_bytes(b"newer external version")
+        self.assertEqual(self.backend.save_preview(str(path), "draft", latest["revision"]), {"conflict": True})
+        self.assertEqual(self.backend.save_preview(str(path), "draft", None, True), {"conflict": True})
+        self.assertEqual(path.read_bytes(), b"newer external version")
+        copy = self.root / "lesson.edited.srt"
+        response = self.backend.save_preview(str(copy), "draft", None, True)
+        self.assertEqual(response["revision"], self.backend.preview(str(copy))["revision"])
+        self.assertEqual(copy.read_bytes(), b"draft")
+        path.unlink()
+        self.assertEqual(self.backend.save_preview(str(path), "draft", latest["revision"]), {"conflict": True})
+        self.assertFalse(path.exists())
+
+    def test_partial_preview_rechecks_delta_before_publishing(self):
+        path = self.root / "clip.partial.srt"
+        path.write_bytes(b"1\n00:00:00,000 --> 00:00:01,000\nFirst\n")
+        journal = desktop_backend.CheckpointJournal(path)
+        journal.start()
+        before = self.backend.preview(str(path))
+        revision = desktop_backend._preview_revision
+
+        def change_during_save(file):
+            if list(self.root.glob("*.tmp")):
+                journal.append({"count": 1, "tail_ms": 1000, "segments": [[2000, 3000, "Second"]]})
+            return revision(file)
+
+        with patch.object(desktop_backend, "_preview_revision", side_effect=change_during_save):
+            result = self.backend.save_preview(str(path), "edited", before["revision"])
+        self.assertEqual(result, {"conflict": True})
+        self.assertTrue(journal.path.exists())
+        self.assertIn("Second", self.backend.preview(str(path))["text"])
+        self.assertEqual(list(self.root.glob("*.tmp")), [])
+
+    def test_interrupted_preview_without_disk_snapshot_protects_new_file(self):
+        path = self.root / "clip.partial.srt"
+        self.backend.emit({"type": "preview", "message": "draft", "source_path": str(path)})
+        revision = self.events[-1]["revision"]
+        path.write_bytes(b"other")
+        self.assertEqual(self.backend.save_preview(str(path), "draft", revision), {"conflict": True})
+        self.assertEqual(path.read_bytes(), b"other")
+
+    def test_preview_keeps_journal_created_just_after_snapshot_replacement(self):
+        path = self.root / "race.partial.srt"
+        path.write_bytes(b"original")
+        preview = self.backend.preview(str(path))
+        journal = desktop_backend.CheckpointJournal(path)
+        replace = Path.replace
+
+        def replace_then_append(candidate, target):
+            published = replace(candidate, target)
+            if target == path:
+                journal.start()
+                journal.append({"count": 1, "tail_ms": 1000, "segments": [[2000, 3000, "new"]]})
+            return published
+
+        with patch.object(Path, "replace", replace_then_append):
+            saved = self.backend.save_preview(str(path), "edited", preview["revision"])
+        self.assertEqual(saved["revision"], "")
+        self.assertEqual(list(journal.records())[0]["segments"][0][-1], "new")
+        self.assertEqual(self.backend.save_preview(str(path), "stale", saved["revision"]), {"conflict": True})
+        self.assertEqual(path.read_bytes(), b"edited")
+
+    def test_large_queue_replays_removals_then_readd_and_reorder_reset_journal(self):
+        backend = self.backend
+        paths = [self.root / f"{i}.wav" for i in range(150)]
+        backend.jobs = paths.copy()
+        backend.publish_queue()
+        backend.queue_deltas = True
+        with patch.object(desktop_backend.srt, "save_json", wraps=save_json) as save:
+            for path in paths[:20]:
+                backend.jobs.remove(path)
+                backend.publish_queue(completed=path)
+            save.assert_not_called()
+        self.assertEqual(self.events[-1]["removed"], str(paths[19]))
+        journal = backend._queue_journal.path
+        with journal.open("ab") as stream:
+            stream.write(b"incomplete")
+        restored = desktop_backend.DesktopBackend(lambda _: None)
+        self.assertEqual(restored.jobs, paths[20:])
+        paths[0].touch()
+        restored.add([str(paths[0])])
+        self.assertFalse(journal.exists())
+        order = list(reversed(restored.jobs))
+        restored.change_queue("reorder", list(map(str, order)))
+        self.assertEqual(desktop_backend.DesktopBackend(lambda _: None).jobs, order)
+        with patch.object(restored._queue_journal, "append", side_effect=OSError("full")):
+            restored.publish_queue(completed=restored.jobs.pop(0))
+        self.assertEqual(desktop_backend.DesktopBackend(lambda _: None).jobs, order[1:])
+
+    def test_append_events_keep_prior_rows_and_invalidate_replaced_history(self):
+        backend = self.backend
+        backend.queue_appends = True
+        first, second, third = [self.root / name for name in ("a.mp4", "b.wav", "c.mkv")]
+        for path in (first, second, third):
+            path.touch()
+        save_json(backend.history_path, {"done": [str(second)]})
+        with patch.object(backend, "history", wraps=backend.history) as read:
+            self.assertEqual(backend.add([str(first), str(second)])["added"], 1)
+            self.assertEqual(backend.add([str(first), str(second)])["skipped"], 2)
+            self.assertEqual(read.call_count, 1)
+            self.assertEqual(len(self.events), 1)
+            self.assertEqual([row["path"] for row in self.events[0]["added"]], [str(first)])
+            save_json(backend.history_path, {"done": [str(third)]})
+            self.assertEqual(backend.add([str(second), str(third)])["added"], 1)
+            self.assertEqual(read.call_count, 2)
+        self.assertEqual([row["path"] for row in self.events[-1]["added"]], [str(second)])
+        self.assertEqual(load_json(backend.queue_path), [str(first), str(second)])
+        self.assertEqual([job["path"] for job in backend.queue()], [str(first), str(second)])
+
     def test_audio_never_embeds_and_translation_retry_checks_mode(self):
         audio = self.root / "lesson.mp3"
         video = audio.with_suffix(".mp4")
@@ -348,6 +467,99 @@ class TestDesktopRegressions(unittest.TestCase):
         self.assertIn("你好", source.read_text(encoding="utf-8"))
         self.assertEqual([e for e in self.events if e["type"] == "results"][-1]
                          ["summary"]["rows"][0]["status"], "跳过")
+
+    def test_preview_create_only_preserves_orphan_journal(self):
+        path = self.root / "clip.partial.srt"
+        path.touch()
+        journal = desktop_backend.CheckpointJournal(path)
+        journal.start()
+        original = journal.path.read_bytes()
+        path.unlink()
+        self.assertEqual(self.backend.save_preview(str(path), "draft"), {"conflict": True})
+        self.assertEqual(self.backend.save_preview(str(path), "draft", None, True), {"conflict": True})
+        self.assertEqual(journal.path.read_bytes(), original)
+        self.assertFalse(path.exists())
+
+    def test_history_damage_requires_backup_for_all_writers(self):
+        from subtitle_app.translator import _record_progress
+        backend = self.backend
+        audio = self.root / "sample.wav"
+        audio.touch()
+        backend.jobs = [audio]
+        path = backend.history_path
+        path.parent.mkdir(exist_ok=True)
+        raw = b'{"ignored":["prior.wav"],"done":['
+        path.write_bytes(raw)
+        with patch("subtitle_app.translator._copy_unique_backup", side_effect=PermissionError):
+            for update in (lambda: _record_progress(self.root, audio),
+                           lambda: backend.change_queue("ignore", [str(audio)]),
+                           lambda: backend.remove_history("done", [str(audio)])):
+                with self.assertRaises(PermissionError):
+                    update()
+                self.assertEqual(path.read_bytes(), raw)
+        _record_progress(self.root, audio)
+        self.assertEqual((path.parent / "history.recovery.json").read_bytes(), raw)
+        self.assertEqual(backend.history()["done"], [str(audio)])
+
+    def test_retry_preserves_edited_sidecar_without_reprocessing(self):
+        from subtitle_app.translator import _record_progress
+        audio = self.root / "edit.wav"
+        audio.touch()
+        output = audio.with_suffix(".srt")
+        output.write_bytes(b"original")
+        _record_progress(self.root, audio, output, {"translate_enabled": False})
+        edited = b"1\n00:00:00,000 --> 00:00:01,000\nUser edit\n"
+        output.write_bytes(edited)
+        self.assertEqual(self.backend.add([str(audio)])["added"], 1)
+        self.backend.start_processing(translate=False, retry=True)
+        self.backend.task.join(5)
+        self.assertEqual(self.backend.jobs, [audio])
+        self.assertIn("已被改动", load_json(self.backend.results_path)["rows"][0]["reason"])
+        self.assertEqual(output.read_bytes(), edited)
+
+    def test_same_path_replacement_does_not_skip_or_use_stale_sidecar(self):
+        from subtitle_app.translator import _record_progress
+        audio = self.root / "sample.wav"
+        audio.write_bytes(b"original")
+        output = audio.with_suffix(".srt")
+        output.write_bytes(b"1\n00:00:00,000 --> 00:00:01,000\nOriginal\n")
+        _record_progress(self.root, audio, output, {"translate_enabled": False})
+        backend = self.backend
+        self.assertEqual(backend.add([str(audio)])["skipped"], 1)
+        audio.write_bytes(b"new media")
+        self.assertEqual(backend.add([str(audio)])["added"], 1)
+        with patch.object(backend.worker.transcriber, "transcribe_video") as model:
+            backend.start_processing(translate=False, retry=True)
+            backend.task.join(5)
+            model.assert_not_called()
+        self.assertEqual(backend.jobs, [audio])
+        self.assertIn("已更换", load_json(backend.results_path)["rows"][0]["reason"])
+        self.assertIn(b"Original", output.read_bytes())
+
+    def test_verified_video_with_extra_tracks_keeps_sources_in_both_embed_paths(self):
+        from subtitle_app import muxer
+        for manual in (True, False):
+            video = self.root / f"clip-{manual}.mp4"
+            video.write_bytes(b"original")
+            sub = video.with_suffix(".srt")
+            sub.write_bytes(b"1\n00:00:00,000 --> 00:00:01,000\nHello\n")
+            def run(cmd, *args):
+                Path(cmd[-1]).write_bytes(b"x" * 2048)
+                return Mock(returncode=0), "", ""
+            source = muxer._MediaInfo(10, 1, 1, [{"codec_name": "hdmv_pgs_subtitle"}])
+            target = muxer._MediaInfo(10, 1, 1, [{"codec_name": "subrip"}])
+            with patch.object(muxer, "_resolve_probe", return_value="mock"), \
+                    patch.object(muxer, "_probe_media", side_effect=[source, target]), \
+                    patch.object(muxer, "_run_ffmpeg", side_effect=run):
+                if manual:
+                    self.backend.process_media("embed", [(video, sub)], "mock", False)
+                else:
+                    opts = dict(work_dir=self.root, translate_enabled=False, language="en", _ffmpeg="mock")
+                    translate_only(sub, self.root, video, 1, 1, opts, self.events.append)
+            self.assertEqual(video.read_bytes(), b"original")
+            self.assertTrue(sub.exists())
+            self.assertTrue(video.with_suffix(".mkv").exists())
+            self.assertTrue(any("已保留原片" in e.get("message", "") for e in self.events))
 
     def test_backup_failure_preserves_sources_and_completion(self):
         video = self.root / "lesson.mp4"
@@ -903,6 +1115,35 @@ class TestDesktopRegressions(unittest.TestCase):
         self.assertTrue(video.exists())
         self.assertTrue(subtitle.exists())
         self.assertTrue(self.events[-1]["failed"])
+
+    def test_paused_manual_media_rejects_a_replaced_output_before_source_cleanup(self):
+        for kind in ("embed", "extract"):
+            with self.subTest(kind=kind):
+                video = self.root / ("source.mp4" if kind == "embed" else "other.mkv")
+                sub = video.with_suffix(".srt")
+                output = video.with_suffix(".mkv" if kind == "embed" else ".mp4")
+                video.write_bytes(b"original")
+                sub.write_bytes(b"captions")
+
+                def produce(*args, **kwargs):
+                    output.write_bytes(b"verified output")
+                    return output, True
+
+                def resume():
+                    if output.exists():
+                        output.write_bytes(b"bad")
+                    return False
+
+                with patch.object(self.backend, "checkpoint", side_effect=resume), \
+                        patch.object(desktop_backend.muxer, "embed_subtitles_to_video", side_effect=produce), \
+                        patch.object(desktop_backend.muxer, "extract_embedded_subtitle", return_value=(sub, "ok")), \
+                        patch.object(desktop_backend.muxer, "convert_to_mp4", side_effect=produce):
+                    self.backend.process_media(kind, [(video, sub if kind == "embed" else None)], "mock", True)
+                self.assertTrue(self.events[-1]["failed"])
+                self.assertEqual(video.read_bytes(), b"original")
+                self.assertEqual(sub.read_bytes(), b"captions")
+                self.assertEqual(output.read_bytes(), b"bad")
+                self.assertNotIn(str(output), load_json(self.backend.results_path)["rows"][0]["outputs"])
 
     def test_manual_embed_waits_for_all_users_of_a_shared_subtitle(self):
         for failed in (None, 0, 1):

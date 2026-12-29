@@ -7,6 +7,7 @@
 transcriber / translator / muxer 模块完成。
 """
 import logging
+import os
 import stat
 import subprocess
 import tempfile
@@ -18,10 +19,12 @@ from typing import Callable, List, Optional, Tuple
 
 from .srt_utils import (
     VIDEO_EXTS, AUDIO_EXTS, SUB_EXTS, safe_stem,
-    file_stamp, find_existing_subtitle, find_tool,
+    FileStamp, file_stamp, require_unchanged, find_existing_subtitle, find_tool,
     IGNORE_FILE, is_source_subtitle_stem, parse_srt,
 )
 from .checkpoints import CheckpointJournal
+from .config import cfg
+from . import translation
 from .muxer import valid_retry_video
 from .transcriber import Transcriber
 from .translation import TranslationStopped
@@ -33,7 +36,7 @@ logger = logging.getLogger(__name__)
 def _archive_correction_files(item: Path, language: str, post: Callable) -> None:
     """只移开本次转写、翻译会读写的文件，保留其他语种及用户外挂字幕。"""
     stem = safe_stem(item.name)
-    files = [item.with_name(f"{stem}.{language}.srt")]
+    files = [item.with_name(f"{stem}.{language}.srt"), item.with_name(f"{stem}.partial.srt.meta.json")]
     for name in (f"{stem}.partial.srt", f"{stem}.{language}.translate_state.json",
                  f"{stem}.{language}.partial.srt"):
         snapshot = item.with_name(name)
@@ -67,9 +70,59 @@ def _archive_correction_files(item: Path, language: str, post: Callable) -> None
           "message": f"已备份 {len(moved)} 个旧字幕或断点文件至 {backup}"})
 
 
-def _verified_retry_output(item: Path, final_srt: Path, opts: dict,
-                           ffmpeg: Optional[str], ffprobe: Optional[str]) -> Optional[Path]:
-    """只跳过与本次参数匹配且内容仍有效的已完成输出。"""
+def _retry_state_stems(directory: Path, stem: str) -> set[str]:
+    """断点和原稿按同一规则归属，避免把 show.en.mp4 的进度用于 show.mp4。"""
+    stem = stem.lower()
+    prefix = stem + "."
+    states = set()
+    other_media = set()
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            name = entry.name.lower()
+            if not name.startswith(prefix):
+                continue
+            if name.endswith(".translate_state.json"):
+                candidate = name.removesuffix(".translate_state.json")
+                if is_source_subtitle_stem(candidate, stem) and entry.is_file():
+                    states.add(candidate)
+            else:
+                candidate, ext = os.path.splitext(name)
+                if candidate != stem and (ext in VIDEO_EXTS or ext in AUDIO_EXTS) and entry.is_file():
+                    other_media.add(candidate)
+    return {name for name in states
+            if not any(name == other or name.startswith(other + ".") for other in other_media)}
+
+
+def completion_matches(item: Path, record: dict | None) -> bool:
+    """旧历史沿用原判定。新历史只探测当前候选及同目录成品。"""
+    if not isinstance(record, dict) or "source_stamp" not in record:
+        return True
+    try:
+        output = Path(record["path"])
+        return (output.parent == item.parent and output != item
+                and list(file_stamp(item)) == record["source_stamp"]
+                and list(file_stamp(output)) == record.get("output_stamp"))
+    except (KeyError, TypeError, ValueError, OSError):
+        return False
+
+
+def _subtitle_language(language: str, source: Path, stem: str) -> str:
+    if language != "auto":
+        return language
+    saved = translation.checkpoint_source_language(source)
+    if saved:
+        return saved
+    if source.stem.lower().startswith(stem.lower() + "."):
+        suffix = source.stem[len(stem) + 1:].lower().split(".")[0].split("-")[0]
+        if suffix in vars(cfg.translation_lang_names):
+            return suffix
+    return language
+
+
+def _verified_retry_output(
+    item: Path, final_srt: Path, opts: dict, ffmpeg: Optional[str], ffprobe: Optional[str],
+) -> Optional[tuple[Path, dict[Path, FileStamp]]]:
+    """返回匹配当前参数的有效输出及校验前的文件标记，供暂停恢复后复核。"""
     source = item.resolve()
     if source not in opts.get("_completed_paths", ()):
         return None
@@ -82,6 +135,8 @@ def _verified_retry_output(item: Path, final_srt: Path, opts: dict,
     done_marker = None
     if key in records:
         record = records[key]
+        if not completion_matches(source, record):
+            return None
         if (isinstance(record, dict) and record.get("translated") is translated
                 and (not translated or (
                     record.get("target_lang") == opts.get("target_lang", "zh")
@@ -100,12 +155,13 @@ def _verified_retry_output(item: Path, final_srt: Path, opts: dict,
             done_marker = final_srt
     if done_marker is None or not done_marker.is_file():
         return None
+    checked = {item: file_stamp(item), done_marker: file_stamp(done_marker)}
     try:
         if done_marker.suffix.lower() == ".mkv":
             valid = valid_retry_video(item, done_marker, ffmpeg, ffprobe)
         else:
             valid = any(block.text.strip() for block in parse_srt(done_marker))
-        return done_marker if valid else None
+        return (done_marker, checked) if valid else None
     except (OSError, ValueError, RuntimeError) as error:
         logger.warning("无法验证已有输出 %s: %s", done_marker, error)
         return None
@@ -431,13 +487,29 @@ class SubtitleWorker:
 
         stem = safe_stem(item.name)
         final_srt = output_dir / f"{stem}.srt"
+        if not correcting:
+            record = opts.get("_completed_outputs", {}).get(str(item.resolve()))
+            if isinstance(record, dict) and "source_stamp" in record and item.is_file():
+                if list(file_stamp(item)) != record["source_stamp"]:
+                    if find_existing_subtitle(item) or _retry_state_stems(output_dir, stem):
+                        raise RuntimeError("同路径的媒体已更换，请先移开旧字幕和翻译断点，或选择纠正语言从头转写")
+                elif skip_completed and not completion_matches(item, record):
+                    previous = record.get("path")
+                    if isinstance(previous, str) and Path(previous) == final_srt and final_srt.is_file():
+                        raise RuntimeError("上次生成的字幕已被改动，请核对后使用「开始处理」，或先移开该字幕")
+                    file_post({"type": "log", "level": "WARNING",
+                               "message": "上次成品已更改或移走，不按完成记录跳过"})
 
         if skip_completed:
-            state_stems = {name for file in output_dir.glob("*.translate_state.json")
-                           if is_source_subtitle_stem(name := file.name.lower().removesuffix(".translate_state.json"), stem)
-                           and file.is_file()}
-            done_marker = None if state_stems else _verified_retry_output(item, final_srt, opts, ffmpeg, ffprobe)
-            if done_marker is not None:
+            state_stems = _retry_state_stems(output_dir, stem)
+            verified = None if state_stems else _verified_retry_output(item, final_srt, opts, ffmpeg, ffprobe)
+            # 探测 MKV 可能耗时，期间收到停止或暂停时不能直接把该项移出队列。
+            checkpoint = opts.get("_is_stopped")
+            if self.stop_requested or (checkpoint and checkpoint()):
+                return None
+            if verified is not None:
+                done_marker, checked = verified
+                require_unchanged(checked)
                 file_post({"type": "log", "message": f"跳过：{item.name} 已完成", "level": "INFO"})
                 file_post({"type": "progress", "percent": 100, "stage": "跳过",
                            "detail": "已完成，跳过", "total": total, "cache": 0})
@@ -454,6 +526,9 @@ class SubtitleWorker:
                 if is_subtitle:
                     # 字幕文件的"原文字幕"就是输入文件本身
                     src_srt_for_retry = item
+                elif stem.lower() in state_stems and final_srt.is_file():
+                    # 同名外挂本身也可能是原稿，只有对应断点才能让它优先于带语言后缀的字幕。
+                    src_srt_for_retry = final_srt
                 else:
                     src_srt_for_retry = find_existing_subtitle(item, resume_stems=state_stems)
                 if src_srt_for_retry:
@@ -463,7 +538,7 @@ class SubtitleWorker:
                     self._post_counter(file_post, total)
                     return {
                         "source_srt": src_srt_for_retry,
-                        "detected_lang": language,
+                        "detected_lang": _subtitle_language(language, src_srt_for_retry, stem),
                         "item": item,
                         "output_dir": output_dir,
                         "idx": idx,
@@ -491,6 +566,7 @@ class SubtitleWorker:
                 file_post({"type": "file_mode", "needs_transcribe": False, "idx": idx})
                 file_post({"type": "log", "message": f"发现已有字幕：{existing.name}", "level": "INFO"})
                 source_srt = existing
+                detected_lang = _subtitle_language(language, existing, stem)
                 file_post({"type": "progress", "percent": 10, "stage": "读取字幕",
                            "detail": f"使用已有字幕: {existing.name}", "total": total, "cache": 0})
             else:

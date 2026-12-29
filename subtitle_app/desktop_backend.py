@@ -17,7 +17,7 @@ from . import local_service, muxer, srt_utils as srt, translation
 from .checkpoints import CheckpointJournal, replay_transcript
 from .config import cfg
 from .handoff import HANDOFF_PORT, decode_handoff_request
-from .pipeline import SubtitleWorker
+from .pipeline import SubtitleWorker, completion_matches
 from .power import EnergyUsage, HardwareMonitor
 from .translator import _copy_unique_backup, _progress_file_lock, load_history
 
@@ -84,6 +84,26 @@ def _history_paths(values: list[str]) -> set[Path]:
             for path in map(Path, values)}
 
 
+class _PreviewChanged(Exception):
+    """预览打开后字幕或其增量断点发生了变化。"""
+
+
+def _optional_stamp(path: Path) -> srt.FileStamp | None:
+    try:
+        return srt.file_stamp(path)
+    except FileNotFoundError:
+        return None
+
+
+def _preview_revision(file: Path) -> str:
+    """版本只在后端比较，避免桌面端 JSON 转换丢失大整数精度。"""
+    stamps = [_optional_stamp(file)]
+    if file.name.lower().endswith(".partial.srt"):
+        stamps.append(_optional_stamp(CheckpointJournal(file).path))
+        stamps.append(_optional_stamp(file.with_suffix(".srt.meta.json")))
+    return json.dumps(stamps, separators=(",", ":"))
+
+
 def _fallback_keys(blocks: list[str], rows) -> set[tuple[str, str]]:
     """把翻译阶段的零基行号固定为编号和正文，偏移时间或增删其他段落后仍可定位。"""
     keys = set()
@@ -145,9 +165,12 @@ class DesktopBackend:
         self._queue_warning = ""
         self._queue_read_failed = False
         self._damaged_queue = None
+        self._queue_journal = CheckpointJournal(self.queue_path)
+        self._removed_count = 0
         self.jobs = self._restore_queue()
         self.saved_jobs = tuple(self.jobs)
         self.queue_deltas = False
+        self.queue_appends = False
         self.unchecked: set[Path] = set()
         self._queue_rows: dict[Path, dict] = {}
         self.resume = threading.Condition(self.lock)
@@ -166,6 +189,7 @@ class DesktopBackend:
         self.stop_thread = None
         self.pause = None
         self.history_path = ROOT / srt.IGNORE_FILE
+        self._done_index: tuple[srt.FileStamp, dict[Path, dict | None]] | None = None
         old_history = ROOT / ".subtitle_progress.json"
         if old_history.is_file() and not self.history_path.exists():
             srt.save_json(self.history_path, srt.load_json(old_history))
@@ -179,6 +203,13 @@ class DesktopBackend:
             self.settings["name_glossaries"])
 
     def emit(self, event):
+        if event.get("type") == "preview" and event.get("source_path"):
+            try:
+                revision = _preview_revision(Path(event["source_path"]))
+            except OSError:
+                # 中断预览仍可另存，不能在未知原件状态下直接覆盖。
+                revision = ""
+            event = {**event, "revision": revision}
         if event.get("type") == "preview" and event.get("fallback_rows"):
             # 在编辑器有机会修改正文前记录原始标记，普通预览不需要拆分全文。
             blocks = srt.split_srt_blocks(event["message"])
@@ -275,6 +306,15 @@ class DesktopBackend:
         if damaged or len(jobs) != len(entries):
             self._damaged_queue = original
             self._queue_warning = f"待处理队列含异常数据，已恢复 {len(jobs)} 项。首次改写前会备份原文件。"
+        elif self._queue_journal.path.exists():
+            removed = set()
+            for entry in self._queue_journal.records():
+                if not srt.valid_saved_path(entry.get("removed")):
+                    break
+                removed.add(Path(entry["removed"]))
+            jobs = [path for path in jobs if path not in removed]
+            # 旧日志只回放一次，恢复后的第一次修改重新建立快照。
+            self._removed_count = len(removed)
         return jobs
 
     def _queue_row(self, path: Path, size: int | None = None) -> dict:
@@ -296,9 +336,28 @@ class DesktopBackend:
         self._queue_rows = rows
         return list(rows.values())
 
-    def publish_queue(self, *, completed: Path | None = None):
+    def _save_queue(self, snapshot: tuple[Path, ...], completed: Path | None) -> None:
+        # 大批次逐项出队时只追加删除记录。追加、重排、批次收尾都先原子写完整快照。
+        if (completed is not None and snapshot and len(snapshot) + 1 == len(self.saved_jobs)
+                and (self._removed_count or len(self.saved_jobs) >= 128)
+                and self._removed_count < 512):
+            try:
+                if not self._removed_count:
+                    self._queue_journal.start()
+                self._queue_journal.append({"removed": str(completed)})
+                self._removed_count += 1
+                return
+            except OSError:
+                # 重启、断点截断或增量写失败时，用当前内存队列修复磁盘快照。
+                pass
+        srt.save_json(self.queue_path, list(map(str, snapshot)), indent=None)
+        if self._removed_count or self._queue_journal.path.exists():
+            self._queue_journal.clear()
+        self._removed_count = 0
+
+    def publish_queue(self, *, completed: Path | None = None, added: int | None = None):
         snapshot = tuple(self.jobs)
-        if snapshot != self.saved_jobs:
+        if snapshot != self.saved_jobs or (self._removed_count and completed is None and added is None):
             try:
                 if self._queue_read_failed:
                     raise OSError(self._queue_warning)
@@ -310,11 +369,16 @@ class DesktopBackend:
                     self._damaged_queue = None
                     self._queue_warning = f"原待处理队列已备份至 {backup.name}"
                     self.log(self._queue_warning, "WARNING")
-                srt.save_json(self.queue_path, list(map(str, snapshot)), indent=None)
+                self._save_queue(snapshot, completed)
                 self.saved_jobs = snapshot
             except OSError as error:
                 self.log(f"保存待处理队列失败：{error}", "WARNING")
-        # 仅在已同步的有序连接上逐项移除。旧客户端及其他操作继续发送完整快照。
+        # 两种增量能力分别协商。重复导入仍返回计数，无需重发未变的队列。
+        if self.queue_appends and added is not None:
+            if added:
+                rows = [self._queue_rows[path] for path in self.jobs[-added:]]
+                self.emit({"type": "queue", "added": rows})
+            return
         if self.queue_deltas and completed is not None:
             row = self._queue_rows.pop(completed, None)
             if row is not None:
@@ -322,10 +386,26 @@ class DesktopBackend:
                 return
         self.emit({"type": "queue", "jobs": self.queue()})
 
+    def _completed_paths(self) -> dict[Path, dict | None]:
+        """连续导入时复用已完成路径。历史原子替换后，下次导入重新建立索引。"""
+        try:
+            stamp = srt.file_stamp(self.history_path)
+        except OSError:
+            self._done_index = None
+            stamp = None
+        if self._done_index and self._done_index[0] == stamp:
+            return self._done_index[1]
+        history = self.history(include_outputs=True)
+        done = {path: history["outputs"].get(str(path)) for path in _history_paths(history["done"])}
+        # 只复用非空的成功读取。若读取期间文件发生变化，旧标记不会匹配下一次查询。
+        self._done_index = (stamp, done) if done and stamp else None
+        return done
+
     def add(self, paths, check_done=True, files_only=False):
         known = set(self.jobs)
-        done = _history_paths(self.history()["done"]) if check_done else set()
+        done = self._completed_paths() if check_done else {}
         counts = {"added": 0, "skipped": 0, "invalid": 0}
+        legacy_skips = 0
         for value in paths:
             path = Path(value)
             if not path.is_absolute() and files_only:
@@ -367,17 +447,22 @@ class DesktopBackend:
                     self.log(f"无法读取文件 {candidate}：{error}", "WARNING")
                     continue
                 valid = True
-                if candidate in known or candidate in done:
+                if candidate in known:
+                    counts["skipped"] += 1
+                elif candidate in done and completion_matches(candidate, done[candidate]):
+                    if not isinstance(done[candidate], dict) or "source_stamp" not in done[candidate]:
+                        legacy_skips += 1
                     counts["skipped"] += 1
                 else:
                     known.add(candidate)
                     self.jobs.append(candidate)
-                    if size is not None:
-                        self._queue_rows[candidate] = self._queue_row(candidate, size)
+                    self._queue_rows[candidate] = self._queue_row(candidate, size)
                     counts["added"] += 1
             if not valid:
                 counts["invalid"] += 1
-        self.publish_queue()
+        self.publish_queue(added=counts["added"])
+        if legacy_skips:
+            logger.info("按旧版完成记录跳过 %d 项，缺少文件标记，请核对同名替换的媒体", legacy_skips)
         return counts
 
     def handoff(self, request):
@@ -409,20 +494,22 @@ class DesktopBackend:
             selected.difference_update(self.batch_paths)
             ignored = self.ignored ^ selected
             with _progress_file_lock:
-                history = load_history(self.history_path)
+                history = load_history(self.history_path, for_update=True)
                 srt.save_json(self.history_path, {**history, "ignored": sorted(map(str, ignored))})
             self.ignored = ignored
         self.publish_queue()
 
-    def history(self):
+    def history(self, *, include_outputs=False):
         data = load_history(self.history_path)
+        if include_outputs:
+            return data
         return {key: data[key] for key in ("done", "ignored")}
 
     def remove_history(self, group, paths):
         self.require_idle()
         if group not in {"done", "ignored"}:
             raise ValueError("记录类型无效")
-        data = load_history(self.history_path)
+        data = load_history(self.history_path, for_update=True)
         removed = set(paths)
         if group == "done":
             for path in removed:
@@ -456,12 +543,16 @@ class DesktopBackend:
             return {"text": "", "path": None}
         if file.suffix.lower() != ".srt":
             raise ValueError("请选择 SRT 字幕")
+        file = file.resolve()
+        revision = _preview_revision(file)
         text = srt._read_text_auto(file)
         if file.name.lower().endswith(".partial.srt"):
             blocks = srt.parse_srt_text(text)
             if replay_transcript(file, blocks):
                 text = "\n\n".join(f"{b.index}\n{b.timing}\n{b.text}" for b in blocks)
-        return {"text": text, "path": str(file.resolve())}
+        if revision != _preview_revision(file):
+            raise RuntimeError("读取期间字幕或断点已更改，请重新打开")
+        return {"text": text, "path": str(file), "revision": revision}
 
     @staticmethod
     def analyze(text, fallback_rows=(), paired=False, offset=None, fields=("text", "blocks", "issues")):
@@ -478,15 +569,38 @@ class DesktopBackend:
                     blocks, _fallback_keys(blocks, fallback_rows), paired)
         return result
 
-    def save_preview(self, path, text):
+    def save_preview(self, path, text, revision=None, create_only=False):
         self.require_idle()
         file = Path(path)
         if file.suffix.lower() != ".srt":
             raise ValueError("请选择 SRT 字幕")
-        srt.save_subtitle(file, text)
-        if file.name.lower().endswith(".partial.srt"):
-            CheckpointJournal(file).clear()
+        journal = CheckpointJournal(file) if file.name.lower().endswith(".partial.srt") else None
+        delta_stamp = _optional_stamp(journal.path) if journal else None
+
+        def check_revision():
+            if revision is not None and (not revision or revision != _preview_revision(file)):
+                raise _PreviewChanged
+            if journal and (create_only or not file.exists()):
+                if journal.path.exists() or file.with_suffix(".srt.meta.json").exists():
+                    raise _PreviewChanged
+
+        try:
+            check_revision()
+            srt.save_subtitle(file, text, replace=not create_only, before_publish=check_revision)
+        except _PreviewChanged:
+            return {"conflict": True}
+        except FileExistsError:
+            if create_only:
+                return {"conflict": True}
+            raise
+        if journal and _optional_stamp(journal.path) != delta_stamp:
+            # 在最终替换与清理之间也可能有新进度，不能将其当成本次已合并的增量。
+            self.log(f"字幕已保存，保留了保存期间变化的增量断点：{journal.path.name}", "WARNING")
+            return {"revision": ""}
+        if journal and delta_stamp is not None and not create_only:
+            journal.clear()
         self.log(f"已保存字幕：{file.name}")
+        return {"revision": _preview_revision(file)}
 
     def require_idle(self):
         if self.closing or self.task_kind is not None:
@@ -637,10 +751,10 @@ class DesktopBackend:
             self.log(f"纠正语言：仅本批使用 {language}，从头转写 {len(jobs)} 个文件")
         else:
             self.log(f"{'准备断点重试' if retry else '准备处理'} {len(jobs)} 个文件")
+        history = load_history(self.history_path)
+        opts["_completed_outputs"] = history["outputs"]
         if retry:
-            history = load_history(self.history_path)
             opts["_completed_paths"] = _history_paths(history["done"])
-            opts["_completed_outputs"] = history["outputs"]
         self.unchecked = excluded
         self.launch("pipeline", self.process, opts)
 
@@ -880,6 +994,7 @@ class DesktopBackend:
             reason = ""
             self.log(f"[{index}/{len(records)}] {video.name}")
             args = (ffmpeg, self.emit, self.register_proc, self.worker._unregister_proc)
+            retention = muxer.SourceRetention()
             try:
                 required = {video: srt.file_stamp(video)}
                 if kind == "embed":
@@ -887,41 +1002,50 @@ class DesktopBackend:
                         sources = {subtitle: srt.file_stamp(subtitle)}
                         if subtitle.name.lower().endswith(".partial.srt"):
                             delta = CheckpointJournal(subtitle).path
-                            try:
-                                sources[delta] = srt.file_stamp(delta)
-                            except FileNotFoundError:
-                                sources[delta] = None
+                            sources[delta] = _optional_stamp(delta)
                         subtitle_inputs[subtitle] = sources
                     else:
                         srt.require_unchanged(subtitle_inputs[subtitle])
                     required.update(subtitle_inputs[subtitle])
-                    result, trusted = muxer.embed_subtitles_to_video(video, subtitle, *args, stop_check=self.checkpoint)
+                    result, trusted = muxer.embed_subtitles_to_video(
+                        video, subtitle, *args, stop_check=self.checkpoint, retention=retention)
+                    # 暂停可能持续很久，先固定已验证的成品，恢复后不能信任同名替换件。
+                    if result and trusted:
+                        required[result] = srt.file_stamp(result)
                     if self.checkpoint():
                         break
-                    if result and result.is_file() and trusted:
+                    if result and trusted:
                         self.media_output(result, required)
                         remaining[subtitle] -= 1
                         cleanup = (video, subtitle) if not remaining[subtitle] else (video,)
-                        self.delete_media_sources(result, required, *cleanup)
+                        if retention.reason:
+                            self.log(retention.reason, "WARNING")
+                        else:
+                            self.delete_media_sources(result, required, *cleanup)
                         success += 1
                     else:
                         reason = "嵌入失败或输出未通过验证，已保留源文件"
                 else:
                     result, detail = muxer.extract_embedded_subtitle(video, *args, self.checkpoint)
                     if result and result.is_file():
+                        required[result] = srt.file_stamp(result)
                         self.media_output(result, required)
                         success += 1
                         self.log(detail)
                         if convert and not self.checkpoint():
                             srt.require_unchanged(required)
                             mp4, trusted = muxer.convert_to_mp4(
-                                video, *args, stop_check=self.checkpoint, required=required)
+                                video, *args, stop_check=self.checkpoint, required=required, retention=retention)
+                            if mp4:
+                                required[mp4] = srt.file_stamp(mp4)
                             if self.checkpoint():
                                 break
-                            if mp4 and mp4.is_file():
+                            if mp4:
                                 self.media_output(mp4, required)
-                            if trusted and mp4 and mp4.is_file():
-                                if mp4 != video:
+                            if trusted and mp4:
+                                if retention.reason:
+                                    self.log(retention.reason, "WARNING")
+                                elif mp4 != video:
                                     self.delete_media_sources(mp4, required, video)
                                 converted += 1
                             else:
@@ -947,10 +1071,9 @@ class DesktopBackend:
                    "failed": failed, "message": message})
 
     def media_output(self, result, required):
-        required[result] = srt.file_stamp(result)
+        srt.require_unchanged(required)
         self.results.output(result)
         self.emit({"type": "output_path", "path": str(result)})
-        srt.require_unchanged(required)
 
     def delete_media_sources(self, result, required, *sources):
         for source in sources:
@@ -1026,6 +1149,7 @@ def main():
                 with backend.lock:
                     if command == "initial_state":
                         backend.queue_deltas = request.get("queueDeltas") is True
+                        backend.queue_appends = request.get("queueAppends") is True
                     result = commands[command](*request.get("args", []))
                 send({"id": request["id"], "result": result})
             except BrokenPipeError:

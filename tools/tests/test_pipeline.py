@@ -218,6 +218,10 @@ class TestTranscribeStage(unittest.TestCase):
                 video.with_suffix(ext).touch()
             result = self.w._transcribe_stage(video, 1, 1, {**self.base_opts, "skip_completed": True})
             self.assertEqual(result["source_srt"], video.with_suffix(".ja.srt"))
+            for requested, expected in (("auto", "ja"), ("ko", "ko")):
+                resumed = self.w._transcribe_stage(
+                    video, 1, 1, {**self.base_opts, "language": requested, "skip_completed": True})
+                self.assertEqual(resumed["detected_lang"], expected)
             video.with_suffix(".ja.translate_state.json").unlink()
             video.with_suffix(".mkv").touch()
             with patch("subtitle_app.pipeline.valid_retry_video", return_value=True):
@@ -240,6 +244,36 @@ class TestTranscribeStage(unittest.TestCase):
                 result = self.w._transcribe_stage(item, 1, 1, {**self.base_opts, "skip_completed": True})
             self.assertEqual(result["source_srt"], root / "test.en.srt")
             transcribe.assert_not_called()
+
+    @patch("subtitle_app.pipeline.find_tool", return_value="mock")
+    def test_resume_matches_direct_source_before_unrelated_language(self, _find):
+        with tempfile.TemporaryDirectory() as d:
+            video = Path(d) / "show.mp4"
+            video.touch()
+            direct = video.with_suffix(".srt")
+            direct.write_text("1\n00:00:00,000 --> 00:00:01,000\nEdited source\n")
+            video.with_suffix(".en.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nOther\n")
+            state = video.with_suffix(".translate_state.json")
+            state.write_text('{"originals": {"0": "Edited source"}}')
+            opts = {**self.base_opts, "skip_completed": True, "translate_enabled": True}
+            self.assertEqual(self.w._transcribe_stage(video, 1, 1, opts)["source_srt"], direct)
+            # 断点对应带语言后缀的原稿时，仍应避开同名的最终字幕。
+            state.rename(video.with_suffix(".en.translate_state.json"))
+            self.assertEqual(self.w._transcribe_stage(video, 1, 1, opts)["source_srt"],
+                             video.with_suffix(".en.srt"))
+
+    @patch("subtitle_app.pipeline.find_tool", return_value="mock")
+    @patch("subtitle_app.pipeline.valid_retry_video", return_value=True)
+    def test_retry_ignores_state_owned_by_longer_media_name(self, validate, _find):
+        with tempfile.TemporaryDirectory() as d:
+            video = Path(d) / "show.mp4"
+            for suffix in (".mp4", ".mkv", ".srt", ".en.wav", ".en.ja.srt",
+                           ".en.translate_state.json", ".en.ja.translate_state.json"):
+                video.with_suffix(suffix).touch()
+            opts = {**self.base_opts, "skip_completed": True, "_completed_paths": {video.resolve()}}
+            self.assertIsNone(self.w._transcribe_stage(video, 1, 1, opts))
+            validate.assert_called_once()
+            self.assertTrue(self.post.call_args.args[0]["skipped"])
 
     @patch("subtitle_app.pipeline.find_tool")
     def test_transcribe_stage_skip_completed_with_state(self, mock_find_tool):
@@ -349,6 +383,28 @@ class TestTranscribeStage(unittest.TestCase):
                 for override in ({"target_lang": "en"}, {"translation_only": True}, {"_completed_outputs": {}}):
                     self.assertIsNotNone(self.w._transcribe_stage(item, 1, 1, {**opts, **override}))
                 self.assertEqual(verify.call_count, 1)
+
+    @patch("subtitle_app.pipeline.find_tool", return_value="mock")
+    @patch("subtitle_app.pipeline.valid_retry_video", return_value=True)
+    def test_retry_rechecks_files_after_pause(self, validate, _find):
+        with tempfile.TemporaryDirectory() as d:
+            item = Path(d) / "movie.mp4"
+            output = item.with_suffix(".mkv")
+            item.touch()
+            output.touch()
+            for path in (item, output):
+                with self.subTest(changed=path.name):
+                    def resume():
+                        validate.assert_called_once()
+                        path.write_bytes(b"replacement")
+                        return False
+
+                    opts = {**self.base_opts, "skip_completed": True,
+                            "_completed_paths": {item.resolve()}, "_is_stopped": resume}
+                    with self.assertRaisesRegex(RuntimeError, "文件已更改"):
+                        self.w._transcribe_stage(item, 1, 1, opts)
+                    validate.reset_mock()
+            self.assertFalse(any(c.args[0]["type"] == "file_completed" for c in self.post.call_args_list))
 
     @patch("subtitle_app.pipeline.find_tool")
     def test_transcribe_stage_subtitle_resume_with_state(self, mock_find_tool):
@@ -550,6 +606,27 @@ class TestRun(unittest.TestCase):
                 self.assertTrue(done)
                 self.assertTrue(done[0].get("stopped"), "停止的 done 事件应带 stopped=True")
                 self.w.stop_requested = False
+
+    @patch("subtitle_app.pipeline.find_tool", return_value="mock")
+    @patch("subtitle_app.pipeline.translate_stage")
+    def test_stop_during_retry_validation_does_not_complete_the_file(self, translate, _find):
+        def validate(*args):
+            self.w.stop_requested = True
+            return True
+
+        with tempfile.TemporaryDirectory() as d, \
+                patch("subtitle_app.pipeline.valid_retry_video", side_effect=validate) as verify:
+            item = Path(d) / "done.mp4"
+            item.touch()
+            item.with_suffix(".mkv").touch()
+            opts = self._make_opts(1)
+            opts.update(skip_completed=True, _completed_paths={item.resolve()})
+            self.w._run([item], opts)
+        verify.assert_called_once()
+        translate.assert_not_called()
+        events = [call.args[0] for call in self.post.call_args_list]
+        self.assertFalse(any(e["type"] in {"file_completed", "counter", "file_failed"} for e in events))
+        self.assertTrue(events[-1]["stopped"])
 
     @patch("subtitle_app.pipeline.translate_stage")
     @patch("subtitle_app.pipeline.find_tool")
