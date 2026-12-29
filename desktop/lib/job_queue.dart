@@ -343,18 +343,15 @@ class _QueueListState extends State<_QueueList> with TickerProviderStateMixin {
       if (_rows.isNotEmpty) _list(context),
       IgnorePointer(
         ignoring: _paths.isNotEmpty,
-        child: AnimatedSwitcher(
-          key: ValueKey(DesktopMotion.enabled(context)),
-          duration: DesktopMotion.duration(context, DesktopMotion.content),
-          reverseDuration: DesktopMotion.duration(context, DesktopMotion.feedback),
-          transitionBuilder: fadeScale,
-          child: _paths.isEmpty
+        child: MotionLabel(
+          _rows.isEmpty
               ? const DesktopEmpty(
                   icon: lucide.folder_up,
                   title: '拖入视频、音频或文件夹',
                   detail: '也可以点击上方的“添加文件”',
                 )
               : const SizedBox.shrink(),
+          alignment: Alignment.center,
         ),
       ),
     ],
@@ -470,11 +467,15 @@ class _QueueTileState extends State<_QueueTile> {
                   '已忽略' || '等待处理' => colors.onSurfaceVariant,
                   _ => colors.primary,
                 };
-                return Text(
-                  status,
-                  style: theme.textTheme.labelMedium?.copyWith(
-                    color: color,
-                    fontWeight: FontWeight.w600,
+                return MotionReveal(
+                  trigger: status,
+                  offset: const Offset(0, 3),
+                  child: Text(
+                    status,
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: color,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 );
               },

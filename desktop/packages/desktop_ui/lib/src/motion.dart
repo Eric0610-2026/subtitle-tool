@@ -94,6 +94,15 @@ class PageMotion extends StatefulWidget {
 class _PageMotionState extends State<PageMotion> {
   int _page = 0;
   bool _placeholder = false;
+  bool _settled = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // The switcher keeps its previous controllers until their original
+    // durations expire. Never show them again when motion is re-enabled.
+    if (!DesktopMotion.enabled(context)) _settled = true;
+  }
 
   @override
   void didUpdateWidget(PageMotion oldWidget) {
@@ -101,12 +110,13 @@ class _PageMotionState extends State<PageMotion> {
     if (!Widget.canUpdate(widget.child, oldWidget.child)) {
       _page++;
       _placeholder = widget.placeholder || oldWidget.placeholder;
+      _settled = !DesktopMotion.enabled(context);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final motion = DesktopMotion.enabled(context);
+    final motion = !_settled;
     final shared = widget.direction != null && !_placeholder;
     return transitions.PageTransitionSwitcher(
       duration: motion ? DesktopMotion.content : Duration.zero,
@@ -117,33 +127,12 @@ class _PageMotionState extends State<PageMotion> {
         if (outgoing && (!motion || page.key != ValueKey(_page - 1))) {
           return const SizedBox.shrink();
         }
-        final enter = motion ? primary : kAlwaysCompleteAnimation;
-        final exit = motion ? secondary : kAlwaysDismissedAnimation;
-        return ExcludeSemantics(
-          excluding: outgoing,
-          child: ExcludeFocus(
-            excluding: outgoing,
-            child: IgnorePointer(
-              ignoring: outgoing,
-              child: shared
-                  ? transitions.SharedAxisTransition(
-                      animation: enter,
-                      secondaryAnimation: exit,
-                      transitionType: transitions.SharedAxisTransitionType.horizontal,
-                      fillColor: Colors.transparent,
-                      child: page,
-                    )
-                  : transitions.FadeThroughTransition(
-                      animation: enter,
-                      secondaryAnimation: exit,
-                      // The panel/dialog directly behind the switcher already
-                      // paints the surface. An opaque fill here would sit above
-                      // the dialog's Material and hide ListTile ink/hover.
-                      fillColor: Colors.transparent,
-                      child: page,
-                    ),
-            ),
-          ),
+        return PageMotionLayer(
+          primary: motion ? primary : kAlwaysCompleteAnimation,
+          secondary: motion ? secondary : kAlwaysDismissedAnimation,
+          horizontal: shared,
+          outgoing: outgoing,
+          child: page,
         );
       },
       child: KeyedSubtree(key: ValueKey(_page), child: widget.child),
@@ -151,8 +140,156 @@ class _PageMotionState extends State<PageMotion> {
   }
 }
 
+/// The same Material transition for transient content and kept-alive tabs.
+/// Leave ink and hover visible on the Material surface behind the page.
+class PageMotionLayer extends StatelessWidget {
+  const PageMotionLayer({
+    super.key,
+    required this.primary,
+    required this.secondary,
+    required this.horizontal,
+    required this.outgoing,
+    required this.child,
+  });
+
+  final Animation<double> primary, secondary;
+  final bool horizontal, outgoing;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final content = TickerMode(enabled: !outgoing, child: child);
+    // SharedAxisTransition fades the old page out over 0-30% and the new page
+    // in over 70-100%, leaving the whole body blank in between. Keep the same
+    // horizontal travel and timing, but use complementary opacity curves so
+    // one page stays visible throughout the transition.
+    return ExcludeSemantics(
+      excluding: outgoing,
+      child: ExcludeFocus(
+        excluding: outgoing,
+        child: IgnorePointer(
+          ignoring: outgoing,
+          child: AnimatedBuilder(
+            animation: Listenable.merge([primary, secondary]),
+            child: content,
+            builder: (context, child) {
+              final movingPrimary =
+                  primary.status == AnimationStatus.forward ||
+                  primary.status == AnimationStatus.reverse;
+              final movingSecondary =
+                  secondary.status == AnimationStatus.forward ||
+                  secondary.status == AnimationStatus.reverse;
+              var visibility = outgoing ? 0.0 : 1.0;
+              var travel = 0.0;
+              if (movingPrimary || movingSecondary) {
+                final incoming = movingPrimary;
+                final raw = incoming ? primary.value : secondary.value;
+                final progress = Curves.easeInOutCubic.transform(raw);
+                visibility = incoming ? progress : 1 - progress;
+                travel = (incoming ? 1 - progress : progress) * 24;
+                if (!incoming) travel = -travel;
+              }
+              final result = Opacity(opacity: visibility, child: child);
+              if (horizontal) {
+                return Transform.translate(
+                  offset: Offset(travel, 0),
+                  child: result,
+                );
+              }
+              return Transform.scale(scale: .985 + visibility * .015, child: result);
+            },
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 Widget fadeScale(Widget child, Animation<double> animation) =>
     transitions.FadeScaleTransition(animation: animation, child: child);
+
+/// Keep a single outgoing label, even if multiple status events arrive in
+/// one transition. Only the current child can be read, focused or pressed.
+class MotionLabel extends StatelessWidget {
+  const MotionLabel(this.child, {super.key, this.alignment = Alignment.centerLeft});
+
+  final Widget child;
+  final Alignment alignment;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!DesktopMotion.enabled(context)) return child;
+    return AnimatedSwitcher(
+      duration: DesktopMotion.content,
+      reverseDuration: DesktopMotion.feedback,
+      transitionBuilder: fadeScale,
+      layoutBuilder: (current, previous) => _switchLayout(current, previous, alignment),
+      child: child,
+    );
+  }
+}
+
+Widget _switchLayout(Widget? current, List<Widget> previous, Alignment alignment) {
+  if (current == null && previous.isEmpty) return const SizedBox.shrink();
+  return Stack(
+    alignment: alignment,
+    children: [
+      if (previous.isNotEmpty)
+        ExcludeSemantics(
+          child: ExcludeFocus(child: IgnorePointer(child: previous.last)),
+        ),
+      ?current,
+    ],
+  );
+}
+
+/// Expand an optional row without moving the rest of the panel in one frame.
+class MotionSection extends StatelessWidget {
+  const MotionSection({super.key, required this.child});
+  final Widget? child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!DesktopMotion.enabled(context)) return child ?? const SizedBox.shrink();
+    return AnimatedSwitcher(
+      duration: DesktopMotion.content,
+      reverseDuration: DesktopMotion.feedback,
+      switchInCurve: DesktopMotion.settle,
+      switchOutCurve: DesktopMotion.standard,
+      layoutBuilder: (current, previous) => _switchLayout(current, previous, Alignment.topLeft),
+      transitionBuilder: _expand,
+      child: child,
+    );
+  }
+
+  static Widget _expand(Widget child, Animation<double> animation) => SizeTransition(
+    alignment: Alignment.topLeft,
+    sizeFactor: animation,
+    child: FadeTransition(opacity: animation, child: child),
+  );
+}
+
+class MotionPlayPause extends StatelessWidget {
+  const MotionPlayPause({super.key, required this.pause, this.size = 16});
+  final bool pause;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = DesktopMotion.enabled(context);
+    return TweenAnimationBuilder<double>(
+      key: ValueKey(enabled),
+      tween: Tween(end: pause ? 1 : 0),
+      duration: enabled ? DesktopMotion.content : Duration.zero,
+      curve: DesktopMotion.standard,
+      builder: (_, progress, _) => AnimatedIcon(
+        icon: AnimatedIcons.play_pause,
+        progress: AlwaysStoppedAnimation(progress),
+        size: size,
+      ),
+    );
+  }
+}
 
 /// Lucide's hover trigger runs just once. Replacing only the icon stops an
 /// in-flight hover immediately when Windows turns off animations.

@@ -1,4 +1,5 @@
 import 'package:animated_flip_counter/animated_flip_counter.dart';
+import 'package:desktop_ui/desktop_ui.dart' show PageMotion;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:subtitle_tool/main.dart';
@@ -84,6 +85,81 @@ String? _font(WidgetTester tester, String text) {
 }
 
 void main() {
+  testWidgets('turning motion back on never brings back a departing page', (tester) async {
+    Future<void> show(String label, {bool disabled = false}) => tester.pumpWidget(
+      MediaQuery(
+        data: MediaQueryData(disableAnimations: disabled),
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: PageMotion(
+            child: Text(label, key: ValueKey(label)),
+          ),
+        ),
+      ),
+    );
+
+    await show('第一页');
+    await show('第二页');
+    await tester.pump(const Duration(milliseconds: 30));
+    expect(find.text('第一页'), findsOneWidget);
+    await show('第二页', disabled: true);
+    expect(find.text('第一页'), findsNothing);
+    await show('第二页');
+    expect(find.text('第一页'), findsNothing);
+    expect(find.text('第二页'), findsOneWidget);
+    await tester.pumpAndSettle();
+    await show('第三页');
+    expect(find.text('第二页'), findsOneWidget);
+    await tester.pumpAndSettle();
+    expect(find.text('第二页'), findsNothing);
+  });
+
+  testWidgets('preview switches keep outgoing scroll separate and live rows in place', (
+    tester,
+  ) async {
+    final state = await _state(tester, reduceMotion: false);
+    final tables = find.descendant(of: find.byType(PageMotion), matching: find.byType(ListView));
+    List<ScrollController> controllers() =>
+        tester.widgetList<ListView>(tables).map((list) => list.controller!).toList();
+    PreviewData file(String name) => PreviewData(
+      file: name,
+      text: List.generate(
+        80,
+        (i) => '${i + 1}\n00:00:01,000 --> 00:00:02,000\n$name 第 $i 行',
+      ).join('\n\n'),
+    );
+
+    state.setPreview(file('a.srt'), animate: true);
+    await tester.pumpAndSettle();
+    final first = controllers().single;
+    first.jumpTo(320);
+    await tester.pumpAndSettle();
+    state.setPreview(file('a.srt'), live: true);
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(controllers().single, same(first));
+    expect(first.offset, 320);
+    state.setPreview(file('b.srt'), animate: true);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 45));
+    expect(controllers(), hasLength(2));
+    expect(first.offset, 320);
+    expect(controllers().last.offset, 0);
+    expect(find.text('a.srt').hitTestable(), findsNothing);
+    for (final next in [file('c.srt'), PreviewData(), file('a.srt')]) {
+      state.setPreview(next, animate: true);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 25));
+      expect(controllers().length, lessThanOrEqualTo(2));
+      expect(controllers().every((c) => c.positions.length == 1), isTrue);
+    }
+    await tester.pumpAndSettle();
+    expect(controllers().single.offset, 0);
+    expect(find.text('a.srt'), findsOneWidget);
+    expect(find.text('暂无字幕'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 10));
+  });
+
   testWidgets('preview and single selection are separate while idle and running', (tester) async {
     final state = await _state(tester, reduceMotion: true);
     final queue = state.queue;

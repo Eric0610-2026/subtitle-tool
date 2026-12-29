@@ -26,27 +26,13 @@ Future<List<String>> pickMedia(DesktopState state, {bool video = false, bool mul
 }
 
 Future<bool> ask(BuildContext context, String title, [String? detail]) async =>
-    await showMotionDialog<bool>(
+    await choice<bool>(
       context,
-      Builder(
-        builder: (dialog) => AlertDialog(
-          title: Text(title),
-          content: detail == null ? null : Text(detail),
-          actions: [
-            FButton(
-              variant: .outline,
-              mainAxisSize: .min,
-              onPress: () => Navigator.pop(dialog, false),
-              child: const Text('取消'),
-            ),
-            FButton(
-              mainAxisSize: .min,
-              onPress: () => Navigator.pop(dialog, true),
-              child: const Text('确定'),
-            ),
-          ],
-        ),
-      ),
+      title,
+      detail,
+      choices: const {'取消': false, '确定': true},
+      primary: '确定',
+      dismissible: false,
     ) ??
     false;
 
@@ -59,19 +45,15 @@ class Dashboard extends StatefulWidget {
 
 class _DashboardState extends State<Dashboard> {
   DesktopState get state => widget.state;
-  final _previewScroll = ScrollController();
   final _logScroll = ScrollController();
   Json? _latestLog;
   final _queueHover = ValueNotifier(false);
   final _previewHover = ValueNotifier(false);
-  String _lastPreviewFile = '';
-  final _previewLines = <int, _SubtitleRow>{};
 
   @override
   void dispose() {
     _queueHover.dispose();
     _previewHover.dispose();
-    _previewScroll.dispose();
     _logScroll.dispose();
     super.dispose();
   }
@@ -295,16 +277,13 @@ class _DashboardState extends State<Dashboard> {
                               mainAxisSize: .min,
                               variant: .secondary,
                               size: .md,
-                              prefix: TweenAnimationBuilder<double>(
-                                tween: Tween(end: state.hold == 'running' ? 1 : 0),
-                                duration: DesktopMotion.duration(context, DesktopMotion.content),
-                                builder: (_, progress, _) => AnimatedIcon(
-                                  icon: AnimatedIcons.play_pause,
-                                  progress: AlwaysStoppedAnimation(progress),
-                                  size: 16,
+                              prefix: MotionPlayPause(pause: state.hold == 'running'),
+                              child: MotionLabel(
+                                Text(
+                                  state.hold == 'running' ? '暂停' : '继续',
+                                  key: ValueKey(state.hold == 'running'),
                                 ),
                               ),
-                              child: Text(state.hold == 'running' ? '暂停' : '继续'),
                               onPress: state.canPause
                                   ? _run(() async {
                                       await state.call('set_paused', [state.hold == 'running']);
@@ -468,12 +447,8 @@ class _DashboardState extends State<Dashboard> {
           children: [
             child!,
             IgnorePointer(
-              child: AnimatedSwitcher(
-                key: ValueKey(DesktopMotion.enabled(context)),
-                duration: DesktopMotion.duration(context, DesktopMotion.content),
-                reverseDuration: DesktopMotion.duration(context, DesktopMotion.feedback),
-                transitionBuilder: fadeScale,
-                child: hovered && (queue ? state.ready : state.idle)
+              child: MotionLabel(
+                hovered && (queue ? state.ready : state.idle)
                     ? Container(
                         alignment: Alignment.center,
                         decoration: BoxDecoration(
@@ -488,6 +463,7 @@ class _DashboardState extends State<Dashboard> {
                         ),
                       )
                     : const SizedBox.shrink(),
+                alignment: Alignment.center,
               ),
             ),
           ],
@@ -583,44 +559,30 @@ class _DashboardState extends State<Dashboard> {
                 ),
               ], alignment: Alignment.centerLeft),
             ),
-            if (queue.selected.isNotEmpty)
-              Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 6),
-                  child: FittedBox(
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                child: FittedBox(
+                  alignment: Alignment.centerRight,
+                  fit: BoxFit.scaleDown,
+                  child: MotionLabel(
+                    queue.selected.isEmpty
+                        ? const SizedBox.shrink()
+                        : DesktopCount(queue.selected.length, prefix: '选中 ', suffix: ' 项'),
                     alignment: Alignment.centerRight,
-                    fit: BoxFit.scaleDown,
-                    child: Text(
-                      '选中 ${queue.selected.length} 项',
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
                   ),
                 ),
               ),
+            ),
           ],
         ),
       ),
     ),
   );
 
-  Widget _previewLine(int index, _PreviewRow row, bool paired) {
-    // Reuse unchanged selectable cells across live snapshots (at most 100 cues).
-    final cached = _previewLines[index];
-    if (cached != null && cached.row == row && cached.paired == paired) return cached;
-    return _previewLines[index] = _SubtitleRow(row, paired);
-  }
-
   Widget _preview() {
     final preview = state.preview;
-    if (_lastPreviewFile != preview.file) {
-      _lastPreviewFile = preview.file;
-      _previewLines.clear();
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _previewScroll.hasClients) _previewScroll.jumpTo(0);
-      });
-    }
     final rows = preview.rows;
-    if (rows.isEmpty) _previewLines.clear();
     final canEdit = state.idle && rows.isNotEmpty && !preview.live;
     final filename = preview.path ?? preview.file;
     final total = preview.totalSegments;
@@ -693,24 +655,10 @@ class _DashboardState extends State<Dashboard> {
                     title: '暂无字幕',
                     detail: '点击队列中的文件，或拖入 SRT 字幕',
                   )
-                : MotionReveal(
-                    key: const ValueKey(true),
-                    trigger: state.previewMotion,
-                    child: Column(
-                      children: [
-                        _SubtitleRow(('#', '起止时间', '原文', '译文'), preview.paired, header: true),
-                        const Divider(height: 1),
-                        Expanded(
-                          child: ListView.separated(
-                            controller: _previewScroll,
-                            itemCount: rows.length,
-                            separatorBuilder: (_, _) => const Divider(height: 1),
-                            itemBuilder: (_, index) =>
-                                _previewLine(index, rows[index], preview.paired),
-                          ),
-                        ),
-                      ],
-                    ),
+                : _PreviewTable(
+                    key: ValueKey(preview.file),
+                    preview: preview,
+                    revision: state.previewMotion,
                   ),
           ),
         ),
@@ -719,10 +667,14 @@ class _DashboardState extends State<Dashboard> {
             Expanded(
               child: Tooltip(
                 message: preview.live ? '实时片段只供查看，尚无完整稿可保存。' : filename,
-                child: Text(
-                  label,
-                  style: Theme.of(context).textTheme.bodySmall,
-                  overflow: TextOverflow.ellipsis,
+                child: MotionLabel(
+                  Text(
+                    label,
+                    key: ValueKey(label),
+                    style: Theme.of(context).textTheme.bodySmall,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               ),
             ),
@@ -779,19 +731,9 @@ class _DashboardState extends State<Dashboard> {
     title: '处理进度',
     icon: lucide.activity,
     actions: [
-      AnimatedSwitcher(
-        key: ValueKey(DesktopMotion.enabled(context)),
-        duration: DesktopMotion.duration(context, DesktopMotion.content),
-        reverseDuration: DesktopMotion.duration(context, DesktopMotion.feedback),
-        transitionBuilder: fadeScale,
-        layoutBuilder: (current, previous) => Stack(
-          alignment: Alignment.centerRight,
-          children: [
-            for (final child in previous) ExcludeSemantics(child: IgnorePointer(child: child)),
-            if (current != null) current,
-          ],
-        ),
-        child: _StatusLabel(key: ValueKey(state.displayStatus), text: state.displayStatus),
+      MotionLabel(
+        _StatusLabel(key: ValueKey(state.displayStatus), text: state.displayStatus),
+        alignment: Alignment.centerRight,
       ),
     ],
     body: SingleChildScrollView(
@@ -843,13 +785,16 @@ class _DashboardState extends State<Dashboard> {
       Row(
         children: [
           Expanded(
-            child: Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                color: Theme.of(context).colorScheme.onSurface,
-                fontWeight: FontWeight.w600,
+            child: MotionLabel(
+              Text(
+                label,
+                key: ValueKey(label),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurface,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
           ),
@@ -1020,6 +965,56 @@ class _StatusLabel extends StatelessWidget {
         ? colors.onSurfaceVariant
         : colors.primary;
     return DesktopStatus(text: text, icon: icon, color: color);
+  }
+}
+
+/// Keep the leaving file at its own scroll offset. Live updates and edits
+/// within a file reuse its selectable cells and never remount the list.
+class _PreviewTable extends StatefulWidget {
+  const _PreviewTable({super.key, required this.preview, required this.revision});
+  final PreviewData preview;
+  final int revision;
+
+  @override
+  State<_PreviewTable> createState() => _PreviewTableState();
+}
+
+class _PreviewTableState extends State<_PreviewTable> {
+  final _scroll = ScrollController(keepScrollOffset: false);
+  final _lines = <int, _SubtitleRow>{};
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final rows = widget.preview.rows;
+    final paired = widget.preview.paired;
+    return MotionReveal(
+      trigger: widget.revision,
+      child: Column(
+        children: [
+          _SubtitleRow(('#', '起止时间', '原文', '译文'), paired, header: true),
+          const Divider(height: 1),
+          Expanded(
+            child: ListView.separated(
+              controller: _scroll,
+              itemCount: rows.length,
+              separatorBuilder: (_, _) => const Divider(height: 1),
+              itemBuilder: (_, index) {
+                final row = rows[index];
+                final cached = _lines[index];
+                if (cached != null && cached.row == row && cached.paired == paired) return cached;
+                return _lines[index] = _SubtitleRow(row, paired);
+              },
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }
 

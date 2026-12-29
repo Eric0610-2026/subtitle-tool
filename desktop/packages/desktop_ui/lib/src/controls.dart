@@ -101,7 +101,7 @@ class _SelectMenuState<T> extends State<DesktopSelect<T>> {
         ),
       );
     }
-    return SizedBox(
+    final menu = SizedBox(
       width: widget.width ?? double.infinity,
       child: LayoutBuilder(
         builder: (context, constraints) {
@@ -216,6 +216,8 @@ class _SelectMenuState<T> extends State<DesktopSelect<T>> {
         },
       ),
     );
+    // Keep a stable parent for the menu overlay in the Windows accessibility tree.
+    return Semantics(container: true, explicitChildNodes: true, child: menu);
   }
 }
 
@@ -313,6 +315,52 @@ class Panel extends StatelessWidget {
           ],
         ],
       ),
+    );
+  }
+}
+
+/// Sliding selection for an equally divided tab strip or segmented control.
+class MotionSelection extends StatelessWidget {
+  const MotionSelection({
+    super.key,
+    required this.index,
+    required this.count,
+    required this.child,
+    this.radius = 10,
+  }) : assert(count > 1 && index >= 0 && index < count);
+
+  final int index, count;
+  final double radius;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = DesktopMotion.enabled(context);
+    return Stack(
+      children: [
+        Positioned.fill(
+          child: AnimatedAlign(
+            key: ValueKey(enabled),
+            duration: enabled ? DesktopMotion.content : Duration.zero,
+            curve: DesktopMotion.settle,
+            alignment: AlignmentDirectional(2 * index / (count - 1) - 1, 0),
+            child: FractionallySizedBox(
+              widthFactor: 1 / count,
+              heightFactor: 1,
+              child: Padding(
+                padding: const EdgeInsets.all(1),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: Theme.of(context).colorScheme.primary.withValues(alpha: .12),
+                    borderRadius: BorderRadius.circular(radius),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        child,
+      ],
     );
   }
 }
@@ -528,6 +576,43 @@ class DesktopEmpty extends StatelessWidget {
   }
 }
 
+Future<T?> choice<T>(
+  BuildContext context,
+  String title,
+  String? details, {
+  required Map<String, T> choices,
+  String? primary,
+  bool destructive = false,
+  bool dismissible = true,
+}) => showMotionDialog<T>(
+  context,
+  Builder(
+    builder: (dialog) => DialogFrame(
+      title: title,
+      icon: destructive ? lucide.badge_alert : lucide.circle_help,
+      width: 480,
+      dismiss: dismissible,
+      body: details == null
+          ? null
+          : SizedBox(
+              width: double.infinity,
+              child: SingleChildScrollView(child: SelectableText(details)),
+            ),
+      actions: [
+        for (final entry in choices.entries)
+          FButton(
+            variant: entry.key == primary ? (destructive ? .destructive : .primary) : .outline,
+            mainAxisSize: .min,
+            onPress: () => Navigator.pop(dialog, entry.value),
+            child: Text(entry.key),
+          ),
+      ],
+    ),
+  ),
+  liveTheme: true,
+  barrierDismissible: dismissible,
+);
+
 class DialogFrame extends StatelessWidget {
   const DialogFrame({
     super.key,
@@ -539,7 +624,7 @@ class DialogFrame extends StatelessWidget {
     this.icon,
   });
   final String title;
-  final Widget body;
+  final Widget? body;
   final List<Widget> actions;
   final double width;
   final bool dismiss;
@@ -598,10 +683,12 @@ class DialogFrame extends StatelessWidget {
                 ],
               ),
             ),
-            const Divider(height: 1),
-            Flexible(
-              child: Padding(padding: const EdgeInsets.all(16), child: body),
-            ),
+            if (body != null) ...[
+              const Divider(height: 1),
+              Flexible(
+                child: Padding(padding: const EdgeInsets.all(16), child: body),
+              ),
+            ],
             if (actions.isNotEmpty) ...[
               const Divider(height: 1),
               Padding(

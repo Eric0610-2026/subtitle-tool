@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show kProfileMode;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/rendering.dart';
 import 'package:integration_test/integration_test.dart';
@@ -75,7 +76,7 @@ class _FakeBackend extends Backend {
 }
 
 void main() {
-  IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+  final binding = IntegrationTestWidgetsFlutterBinding.ensureInitialized();
   final output = Platform.environment['SUBTITLE_UI_SHOTS'];
 
   testWidgets('dashboard and dialogs render with the Windows font stack', (tester) async {
@@ -259,6 +260,26 @@ void main() {
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 100)));
     await tester.pump();
     await capture('main-light');
+    if (kProfileMode) {
+      binding.framePolicy = LiveTestWidgetsFlutterBindingFramePolicy.fullyLive;
+      final source = state.preview;
+      await binding.watchPerformance(() async {
+        for (var i = 0; i < 2; i++) {
+          state.setPreview(PreviewData(text: _sample, file: 'example.srt'), animate: true);
+          await tester.pumpAndSettle();
+          state.setPreview(source, animate: true);
+          await tester.pumpAndSettle();
+          for (final label in ['更多设置', '处理历史', '下一页', '上一页', '已忽略', '已完成']) {
+            await tester.tap(find.text(label).hitTestable().first);
+            await tester.pumpAndSettle();
+          }
+          for (final title in ['处理历史 · 57 条', '永久保存']) {
+            Navigator.of(tester.element(find.text(title))).pop();
+            await tester.pumpAndSettle();
+          }
+        }
+      }, reportKey: 'preview_and_history');
+    }
     final progress = tester.element(find.text('总进度'));
     expect((progress.widget as Text).style?.color, Theme.of(progress).colorScheme.onSurface);
 

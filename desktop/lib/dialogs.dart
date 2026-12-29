@@ -338,12 +338,15 @@ class _SettingsDialogState extends State<SettingsDialog> {
               ),
             ],
           ),
-          if (_error case final error?)
-            Text(
-              error,
-              style: Theme.of(context).textTheme.bodyMedium
-                  ?.copyWith(color: Theme.of(context).colorScheme.error),
-            ),
+          MotionSection(
+            child: _error == null
+                ? null
+                : Text(
+                    _error!,
+                    style: Theme.of(context).textTheme.bodyMedium
+                        ?.copyWith(color: Theme.of(context).colorScheme.error),
+                  ),
+          ),
         ],
       ),
     ),
@@ -635,7 +638,7 @@ class _ModelsDialogState extends State<ModelsDialog> {
         children: [
           _row('Whisper', 'whisper'),
           _row('Hy-MT3', 'hy-mt3'),
-          if (state.modelDetail.isNotEmpty) Text(state.modelDetail),
+          MotionSection(child: state.modelDetail.isEmpty ? null : Text(state.modelDetail)),
         ],
       ),
       actions: [
@@ -651,35 +654,14 @@ class _ModelsDialogState extends State<ModelsDialog> {
   );
 }
 
-Future<bool?> _askSaveChanges(BuildContext context, String title, String label) =>
-    showMotionDialog<bool>(
-      context,
-      Builder(
-        builder: (dialog) => AlertDialog(
-          title: Text(title),
-          content: const Text('放弃修改后，未保存的内容将丢失。'),
-          actions: [
-            FButton(
-              variant: .ghost,
-              mainAxisSize: .min,
-              onPress: () => Navigator.pop(dialog),
-              child: const Text('取消'),
-            ),
-            FButton(
-              variant: .outline,
-              mainAxisSize: .min,
-              onPress: () => Navigator.pop(dialog, false),
-              child: const Text('放弃修改'),
-            ),
-            FButton(
-              mainAxisSize: .min,
-              onPress: () => Navigator.pop(dialog, true),
-              child: Text(label),
-            ),
-          ],
-        ),
-      ),
-    );
+Future<bool?> _askSaveChanges(BuildContext context, String title, String label) => choice<bool?>(
+  context,
+  title,
+  '放弃修改后，未保存的内容将丢失。',
+  choices: {'取消': null, '放弃修改': false, label: true},
+  primary: label,
+  dismissible: false,
+);
 
 class EditorDialog extends StatefulWidget {
   const EditorDialog({
@@ -1481,48 +1463,29 @@ class _RecordsDialogState extends State<RecordsDialog> {
           child: Column(
             children: [
               if (!widget.cache)
-                Stack(
-                  children: [
-                    Positioned.fill(
-                      child: AnimatedAlign(
-                        duration: DesktopMotion.duration(context, DesktopMotion.content),
-                        curve: DesktopMotion.settle,
-                        alignment: _group == 'done' ? Alignment.centerLeft : Alignment.centerRight,
-                        child: FractionallySizedBox(
-                          widthFactor: .5,
-                          heightFactor: 1,
-                          child: Padding(
-                            padding: const EdgeInsets.all(1),
-                            child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                color: Theme.of(context).colorScheme.primary.withValues(alpha: .12),
-                                borderRadius: BorderRadius.circular(100),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
+                MotionSelection(
+                  index: _group == 'done' ? 0 : 1,
+                  count: 2,
+                  radius: 100,
+                  child: SegmentedButton<String>(
+                    expandedInsets: EdgeInsets.zero,
+                    style: const ButtonStyle(
+                      backgroundColor: WidgetStatePropertyAll(Colors.transparent),
                     ),
-                    SegmentedButton<String>(
-                      expandedInsets: EdgeInsets.zero,
-                      style: const ButtonStyle(
-                        backgroundColor: WidgetStatePropertyAll(Colors.transparent),
-                      ),
-                      segments: const [
-                        ButtonSegment(value: 'done', label: Text('已完成')),
-                        ButtonSegment(value: 'ignored', label: Text('已忽略')),
-                      ],
-                      selected: {_group},
-                      onSelectionChanged: _working
-                          ? null
-                          : (value) => setState(() {
-                              _group = value.first;
-                              _direction = _group == 'ignored' ? 1 : -1;
-                              _page = 0;
-                              _selected.clear();
-                            }),
-                    ),
-                  ],
+                    segments: const [
+                      ButtonSegment(value: 'done', label: Text('已完成')),
+                      ButtonSegment(value: 'ignored', label: Text('已忽略')),
+                    ],
+                    selected: {_group},
+                    onSelectionChanged: _working
+                        ? null
+                        : (value) => setState(() {
+                            _group = value.first;
+                            _direction = _group == 'ignored' ? 1 : -1;
+                            _page = 0;
+                            _selected.clear();
+                          }),
+                  ),
                 ),
               SizedBox(
                 height: 4,
