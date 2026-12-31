@@ -148,6 +148,7 @@ class DesktopState extends ChangeNotifier
   String counter = '已转写 0 · 已翻译 0 · 缓存 0';
   String modelDetail = '';
   int overall = 0, stagePercent = 0, previewVersion = 0, previewMotion = 0;
+  int previewSession = 0;
   PreviewData preview = PreviewData();
   Future<bool> Function()? _confirmEditorExit;
   bool _confirmingChanges = false;
@@ -371,6 +372,10 @@ class DesktopState extends ChangeNotifier
 
   void setPreview(PreviewData value, {bool animate = false, bool live = false}) {
     previewVersion++;
+    // A clear ends the old scroll session even if its table is still fading out.
+    if (!live && value.file.isEmpty && value.text.isEmpty && value.fallback.isEmpty) {
+      previewSession++;
+    }
     preview = value;
     if (animate) previewMotion++;
     if (live) {

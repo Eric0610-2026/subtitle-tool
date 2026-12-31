@@ -291,7 +291,8 @@ class _QueueListState extends State<_QueueList> with TickerProviderStateMixin {
         minHeight: extent,
         maxHeight: extent,
         child: FadeTransition(
-          opacity: exit.drive(CurveTween(curve: const Interval(.35, 1))),
+          // Fade the second line before the shrinking row clips the glyphs.
+          opacity: exit.drive(CurveTween(curve: const Interval(.54, 1, curve: Curves.easeInQuad))),
           child: ExcludeSemantics(
             child: ExcludeFocus(child: IgnorePointer(child: tile)),
           ),
@@ -299,6 +300,33 @@ class _QueueListState extends State<_QueueList> with TickerProviderStateMixin {
       ),
     );
   }
+
+  Widget _dragProxy(Widget child, int index, Animation<double> animation) => AnimatedBuilder(
+    animation: animation,
+    child: child,
+    builder: (context, child) {
+      final scheme = Theme.of(context).colorScheme;
+      final motion = DesktopMotion.enabled(context);
+      final lift = motion ? DesktopMotion.standard.transform(animation.value) : 1.0;
+      return Transform.translate(
+        offset: Offset(0, motion ? -2 * lift : 0),
+        child: Material(
+          // The drag animation already drives both pickup and release.
+          animationDuration: Duration.zero,
+          color: scheme.surfaceContainerLow,
+          surfaceTintColor: Colors.transparent,
+          shadowColor: scheme.shadow.withValues(alpha: .32),
+          elevation: 5 * lift,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10 * lift),
+            side: BorderSide(color: scheme.primary.withValues(alpha: .32 * lift)),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: child,
+        ),
+      );
+    },
+  );
 
   Widget _list(BuildContext context) {
     // Both lines are single-line. Give Flutter their extent up front so that a
@@ -310,7 +338,6 @@ class _QueueListState extends State<_QueueList> with TickerProviderStateMixin {
       54.0,
       (line(text.bodyMedium!) + line(text.bodySmall!) + 16).ceilToDouble(),
     );
-    final enabled = DesktopMotion.enabled(context);
     final shrinking = _exits.isNotEmpty;
     // Only the row constraints change during removal. Reuse the visible children
     // on each tick and release them as soon as that snapshot is replaced.
@@ -328,7 +355,7 @@ class _QueueListState extends State<_QueueList> with TickerProviderStateMixin {
                 if (i >= _rows.length) return null;
                 return extent * (_exits[_rows[i]['path']]?.value ?? 1);
               },
-        proxyDecorator: enabled ? null : (child, _, _) => Material(child: child),
+        proxyDecorator: _dragProxy,
         onReorderItem: _reorder,
         itemBuilder: (_, i) =>
             shrinking ? tiles.putIfAbsent(i, () => _buildRow(i, extent)) : _buildRow(i, extent),
@@ -413,7 +440,7 @@ class _QueueTileState extends State<_QueueTile> {
     final colors = theme.colorScheme;
     final size = (job['size'] as String? ?? '').replaceAll('[', '').replaceAll(']', '');
     final details = [audio ? '音频' : '视频', if (size.isNotEmpty) size].join(' · ');
-    return ListTile(
+    final tile = ListTile(
       dense: true,
       selected: _selected,
       shape: Border(bottom: BorderSide(color: colors.outlineVariant.withValues(alpha: .35))),
@@ -515,5 +542,6 @@ class _QueueTileState extends State<_QueueTile> {
           ? () => unawaited(state.run(() => state.openPreview(path, media: true)))
           : null,
     );
+    return MotionRowSelection(selected: _selected, child: tile);
   }
 }

@@ -1471,6 +1471,7 @@ class _RecordsDialogState extends State<RecordsDialog> {
                     expandedInsets: EdgeInsets.zero,
                     style: const ButtonStyle(
                       backgroundColor: WidgetStatePropertyAll(Colors.transparent),
+                      splashFactory: NoSplash.splashFactory,
                     ),
                     segments: const [
                       ButtonSegment(value: 'done', label: Text('已完成')),

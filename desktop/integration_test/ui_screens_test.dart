@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/foundation.dart' show kProfileMode;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/rendering.dart';
@@ -166,6 +167,7 @@ void main() {
     );
     await mount();
     await tester.pump(const Duration(milliseconds: 1200));
+    await tester.pumpAndSettle();
 
     Future<void> capture(String name) async {
       if (output == null) return;
@@ -184,6 +186,30 @@ void main() {
     expect(find.text('96.5 W'), findsOneWidget);
     expect(find.textContaining('CPU + GPU'), findsNothing);
     await capture('main-dark');
+    if (output != null) {
+      final queue = find.byType(DropTarget).first;
+      final target = tester.widget<DropTarget>(queue);
+      final event = DropEventDetails(
+        localPosition: tester.getSize(queue).center(Offset.zero),
+        globalPosition: tester.getCenter(queue),
+      );
+      target.onDragEntered!(event);
+      await tester.pumpAndSettle();
+      await capture('drop-queue');
+      target.onDragExited!(event);
+      await tester.pumpAndSettle();
+      final drag = await tester.startGesture(
+        tester.getCenter(find.byIcon(Icons.drag_indicator_rounded).first),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      await drag.moveBy(const Offset(0, 8));
+      await tester.pump();
+      await drag.moveBy(const Offset(0, 35));
+      await tester.pumpAndSettle();
+      await capture('queue-lift');
+      await drag.cancel();
+      await tester.pumpAndSettle();
+    }
     await tester.tap(find.text('处理结果'));
     await tester.pumpAndSettle();
     expect(find.textContaining('24.60 Wh（0.02460 度）'), findsOneWidget);
@@ -223,6 +249,11 @@ void main() {
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('更多设置'));
+    if (output != null) {
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      await capture('settings-enter');
+    }
     await tester.pump(const Duration(milliseconds: 600));
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 100)));
     await tester.pump();
@@ -245,11 +276,27 @@ void main() {
     expect(find.text('处理历史 · 57 条'), findsOneWidget);
     await capture('records-dark');
     await tester.tap(find.text('下一页'));
+    if (output != null) {
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 70));
+      await capture('records-turn');
+    }
     await tester.pump(const Duration(milliseconds: 600));
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 100)));
     await tester.pump();
     expect(find.text('第 2 / 2 页'), findsOneWidget);
     await capture('records-page2-dark');
+    await tester.tap(find.text('已忽略'));
+    await tester.pump();
+    if (output != null) {
+      await tester.pump(const Duration(milliseconds: 60));
+      await capture('records-select');
+    }
+    await tester.pumpAndSettle();
+    expect(find.text('暂无记录'), findsOneWidget);
+    await tester.tap(find.text('已完成'));
+    await tester.pumpAndSettle();
+    expect(find.text('第 1 / 2 页'), findsOneWidget);
     Navigator.of(tester.element(find.text('处理历史 · 57 条'))).pop();
     await tester.pump(const Duration(milliseconds: 500));
 
@@ -367,11 +414,65 @@ void main() {
     expect(find.text('等待处理'), findsOneWidget);
     expect(find.text('处理中'), findsNWidgets(2));
     await capture('running-light');
+
+    Future<void> liveProgress() async {
+      final lines = _sample.trim().split('\n\n');
+      void translate(int count) {
+        state.setPreview(
+          PreviewData.fromEvent({
+            'type': 'translation_preview',
+            'file': saved.file,
+            'message': [
+              for (final (i, line) in lines.indexed)
+                i < count ? line : line.substring(0, line.lastIndexOf('\n')),
+            ].join('\n\n'),
+          }, state.preview),
+        );
+      }
+
+      state.stage = '字幕翻译';
+      state.stagePercent = 0;
+      state.stageDetail = '本地翻译';
+      state.overallDetail = '正在翻译第 2 个文件';
+      state.counter = '已转写 3 · 已翻译 0 · 缓存 0';
+      state.progressUpdates.refresh();
+      translate(0);
+      await tester.pumpAndSettle();
+      for (var i = 1; i <= 12; i++) {
+        if (i % 4 == 0) translate(i ~/ 4);
+        state.overall = 46 + i * 2;
+        state.stagePercent = (i * 100 / 12).round();
+        state.counter = '已转写 3 · 已翻译 ${i ~/ 4} · 缓存 0';
+        state.progressUpdates.refresh();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 60));
+        if (i == 5) await capture('live-translation');
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('70%'), findsOneWidget);
+      expect(find.text('100%'), findsOneWidget);
+      expect(
+        find.text('We tuck repetitive steps away and keep important states in view.'),
+        findsOneWidget,
+      );
+      expect(backend.saves, hasLength(4));
+    }
+
+    if (kProfileMode) {
+      await binding.watchPerformance(liveProgress, reportKey: 'live_translation');
+    } else {
+      await liveProgress();
+    }
     state.queue.removeCompleted(second);
     await tester.pumpAndSettle();
     expect(find.text('产品演示.mkv'), findsNothing);
     state.busy = null;
     state.status = '就绪';
+    state.stage = '当前阶段';
+    state.overall = state.stagePercent = 0;
+    state.overallDetail = '等待开始';
+    state.stageDetail = '';
+    state.counter = '已转写 0 · 已翻译 0 · 缓存 0';
     state.queue.replace(const []);
     state.setPreview(PreviewData());
     await mount();

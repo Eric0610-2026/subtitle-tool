@@ -421,7 +421,6 @@ class _DashboardState extends State<Dashboard> {
   }
 
   Widget _drop(bool queue, Widget child) {
-    final scheme = Theme.of(context).colorScheme;
     final hover = queue ? _queueHover : _previewHover;
     return DropTarget(
       onDragEntered: (_) {
@@ -447,26 +446,45 @@ class _DashboardState extends State<Dashboard> {
           children: [
             child!,
             IgnorePointer(
-              child: MotionLabel(
-                hovered && (queue ? state.ready : state.idle)
-                    ? Container(
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: scheme.surfaceContainerLow.withValues(alpha: .88),
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(width: 2, color: scheme.primary),
-                        ),
-                        child: DesktopEmpty(
-                          icon: queue ? lucide.folder_input : lucide.file_check,
-                          title: queue ? '松开以添加到队列' : '松开以打开字幕',
-                          detail: queue ? '支持视频、音频和文件夹' : '仅打开第一个 SRT 文件',
-                        ),
-                      )
-                    : const SizedBox.shrink(),
-                alignment: Alignment.center,
-              ),
+              child: _dropHint(context, queue, hovered && (queue ? state.ready : state.idle)),
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  // Keep the outline on the real target, even when a drag crosses back and
+  // forth between the queue and preview. Only the prompt moves inside it.
+  Widget _dropHint(BuildContext context, bool queue, bool visible) {
+    final scheme = Theme.of(context).colorScheme;
+    final motion = DesktopMotion.enabled(context);
+    return TweenAnimationBuilder<double>(
+      key: ValueKey(motion),
+      tween: Tween(end: visible ? 1 : 0),
+      duration: motion ? DesktopMotion.feedback : Duration.zero,
+      curve: DesktopMotion.settle,
+      builder: (_, opacity, child) => opacity == 0
+          ? const SizedBox.shrink()
+          : ExcludeSemantics(
+              excluding: !visible,
+              child: Opacity(opacity: opacity, child: child),
+            ),
+      child: Container(
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainerLow.withValues(alpha: .88),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(width: 2, color: scheme.primary),
+        ),
+        child: MotionReveal(
+          onMount: true,
+          offset: const Offset(0, 7),
+          child: DesktopEmpty(
+            icon: queue ? lucide.folder_input : lucide.file_check,
+            title: queue ? '松开以添加到队列' : '松开以打开字幕',
+            detail: queue ? '支持视频、音频和文件夹' : '仅打开第一个 SRT 文件',
+          ),
         ),
       ),
     );
@@ -656,7 +674,7 @@ class _DashboardState extends State<Dashboard> {
                     detail: '点击队列中的文件，或拖入 SRT 字幕',
                   )
                 : _PreviewTable(
-                    key: ValueKey(preview.file),
+                    key: ValueKey((state.previewSession, preview.file)),
                     preview: preview,
                     revision: state.previewMotion,
                   ),
@@ -993,6 +1011,7 @@ class _PreviewTableState extends State<_PreviewTable> {
   Widget build(BuildContext context) {
     final rows = widget.preview.rows;
     final paired = widget.preview.paired;
+    final live = widget.preview.live;
     return MotionReveal(
       trigger: widget.revision,
       child: Column(
@@ -1007,8 +1026,13 @@ class _PreviewTableState extends State<_PreviewTable> {
               itemBuilder: (_, index) {
                 final row = rows[index];
                 final cached = _lines[index];
-                if (cached != null && cached.row == row && cached.paired == paired) return cached;
-                return _lines[index] = _SubtitleRow(row, paired);
+                if (cached != null &&
+                    cached.row == row &&
+                    cached.paired == paired &&
+                    cached.live == live) {
+                  return cached;
+                }
+                return _lines[index] = _SubtitleRow(row, paired, live: live);
               },
             ),
           ),
@@ -1019,9 +1043,9 @@ class _PreviewTableState extends State<_PreviewTable> {
 }
 
 class _SubtitleRow extends StatelessWidget {
-  const _SubtitleRow(this.row, this.paired, {this.header = false});
+  const _SubtitleRow(this.row, this.paired, {this.header = false, this.live = false});
   final _PreviewRow row;
-  final bool paired, header;
+  final bool paired, header, live;
 
   @override
   Widget build(BuildContext context) {
@@ -1066,9 +1090,98 @@ class _SubtitleRow extends StatelessWidget {
             ),
           ),
           Expanded(child: body(row.$3)),
-          if (paired) ...[const SizedBox(width: 9), Expanded(child: body(row.$4))],
+          if (paired) ...[
+            const SizedBox(width: 9),
+            Expanded(
+              child: header
+                  ? body(row.$4)
+                  : _TranslationCell(text: row.$4, live: live, child: body(row.$4)),
+            ),
+          ],
         ],
       ),
+    );
+  }
+}
+
+// A translation snapshot can contain a hundred cues. Only a change to a
+// mounted cell receives a wash of colour. Scrolling never replays old updates.
+class _TranslationCell extends StatefulWidget {
+  const _TranslationCell({required this.text, required this.live, required this.child});
+  final String text;
+  final bool live;
+  final Widget child;
+
+  @override
+  State<_TranslationCell> createState() => _TranslationCellState();
+}
+
+class _TranslationCellState extends State<_TranslationCell> with SingleTickerProviderStateMixin {
+  // A static SRT, including very long files, needs no animation controllers.
+  AnimationController? _ink;
+  bool get _animate => widget.live && DesktopMotion.active(context);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_animate) _ink?.value = 1;
+  }
+
+  @override
+  void didUpdateWidget(_TranslationCell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_animate || widget.text.isEmpty) {
+      _ink?.value = 1;
+    } else if (oldWidget.text != widget.text) {
+      _ink ??= AnimationController(vsync: this, duration: const Duration(milliseconds: 540));
+      _ink!.forward(from: 0);
+    }
+  }
+
+  @override
+  void dispose() {
+    _ink?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tint = Theme.of(context).colorScheme.primary;
+    return Stack(
+      fit: StackFit.passthrough,
+      clipBehavior: Clip.none,
+      children: [
+        if (_ink case final ink?)
+          Positioned.fill(
+            left: -3,
+            right: -3,
+            top: -2,
+            bottom: -2,
+            child: IgnorePointer(
+              child: AnimatedBuilder(
+                animation: ink,
+                builder: (_, _) {
+                  if (ink.isCompleted) return const SizedBox.shrink();
+                  final fade = const Interval(.14, 1, curve: Curves.easeInOut).transform(ink.value);
+                  return DecoratedBox(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(4),
+                      gradient: LinearGradient(
+                        begin: AlignmentDirectional.centerStart,
+                        end: AlignmentDirectional.centerEnd,
+                        colors: [
+                          tint.withValues(alpha: .15 * (1 - fade)),
+                          tint.withValues(alpha: 0),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        widget.child,
+      ],
     );
   }
 }

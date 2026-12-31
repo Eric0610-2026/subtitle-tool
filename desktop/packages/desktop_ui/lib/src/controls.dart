@@ -9,43 +9,116 @@ Future<T?> showMotionDialog<T>(
 }) {
   final theme = Theme.of(context);
   final navigator = Navigator.of(context, rootNavigator: true);
-  Offset? origin;
-  final sourceBox = source?.findRenderObject();
+  var alignment = Alignment.center;
+  final sourceBox = source?.mounted == true ? source!.findRenderObject() : null;
   final overlayBox = navigator.overlay?.context.findRenderObject();
   if (sourceBox is RenderBox &&
       sourceBox.attached &&
       sourceBox.hasSize &&
       overlayBox is RenderBox &&
       overlayBox.attached &&
-      overlayBox.hasSize) {
-    origin = sourceBox.localToGlobal(sourceBox.size.center(Offset.zero), ancestor: overlayBox);
-  }
-  final anchor = origin;
-  return showGeneralDialog<T>(
-    context: context,
-    pageBuilder: (_, _, _) => liveTheme ? dialog : Theme(data: theme, child: dialog),
-    barrierDismissible: barrierDismissible,
-    barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
-    barrierColor: theme.colorScheme.scrim.withValues(alpha: .38),
-    transitionDuration: DesktopMotion.duration(context, DesktopMotion.surface),
-    transitionBuilder: (context, animation, _, child) {
-      final progress = DesktopMotion.enabled(context) ? animation : kAlwaysCompleteAnimation;
-      if (anchor == null) return transitions.FadeScaleTransition(animation: progress, child: child);
-      final size = MediaQuery.sizeOf(context);
-      final alignment = size.isEmpty
-          ? Alignment.center
-          : Alignment(2 * anchor.dx / size.width - 1, 2 * anchor.dy / size.height - 1);
-      final eased = progress.drive(CurveTween(curve: DesktopMotion.standard));
-      return FadeTransition(
-        opacity: eased,
-        child: ScaleTransition(
-          alignment: alignment,
-          scale: eased.drive(Tween(begin: .92, end: 1.0)),
-          child: child,
-        ),
+      overlayBox.hasSize &&
+      !overlayBox.size.isEmpty) {
+    final anchor = sourceBox.localToGlobal(
+      sourceBox.size.center(Offset.zero),
+      ancestor: overlayBox,
+    );
+    // Keep the same relative origin when the window is resized with the dialog open.
+    if (anchor.isFinite) {
+      alignment = Alignment(
+        (2 * anchor.dx / overlayBox.size.width - 1).clamp(-1.0, 1.0),
+        (2 * anchor.dy / overlayBox.size.height - 1).clamp(-1.0, 1.0),
       );
-    },
+    }
+  }
+  return navigator.push<T>(
+    _MotionDialogRoute<T>(
+      alignment: alignment,
+      pageBuilder: (_, _, _) => liveTheme ? dialog : Theme(data: theme, child: dialog),
+      barrierDismissible: barrierDismissible,
+      barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
+      barrierColor: theme.colorScheme.scrim.withValues(alpha: .38),
+      transitionDuration: DesktopMotion.duration(context, DesktopMotion.surface),
+    ),
   );
+}
+
+class _MotionDialogRoute<T> extends RawDialogRoute<T> {
+  _MotionDialogRoute({
+    required this.alignment,
+    required super.pageBuilder,
+    required super.barrierDismissible,
+    required super.barrierLabel,
+    required super.barrierColor,
+    required super.transitionDuration,
+  });
+
+  final Alignment alignment;
+  late final CurvedAnimation _scale;
+  late final CurvedAnimation _fade;
+
+  @override
+  Duration get reverseTransitionDuration => const Duration(milliseconds: 155);
+
+  @override
+  void install() {
+    super.install();
+    // CurvedAnimation retains the forward curve if a dialog is closed mid-entry.
+    _scale = CurvedAnimation(
+      parent: animation!,
+      curve: DesktopMotion._land,
+      reverseCurve: Curves.easeOutQuad,
+    );
+    _fade = CurvedAnimation(
+      parent: animation!,
+      curve: const Interval(0, .7, curve: Curves.easeOutQuad),
+      reverseCurve: Curves.easeInQuad,
+    );
+  }
+
+  @override
+  Widget buildTransitions(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    final enabled = DesktopMotion.enabled(context);
+    controller?.reverseDuration = enabled ? reverseTransitionDuration : Duration.zero;
+    // Changing the duration cannot stop an already running route. Finish its
+    // barrier too, after build, so re-enabling motion cannot replay the dialog.
+    if (!enabled && animation.status.isAnimating) {
+      final status = animation.status;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final route = controller;
+        if (navigator != null && route != null && route.isAnimating && route.status == status) {
+          route.value = status == AnimationStatus.forward ? 1 : 0;
+        }
+      });
+    }
+    final size = MediaQuery.sizeOf(context);
+    final offset = alignment.alongSize(size) - size.center(Offset.zero);
+    // Limit how far the centre travels when the trigger is on a wide window's edge.
+    final depth = math.min(.065, 28 / math.max(1.0, offset.distance));
+    final still = animation.status.isForwardOrCompleted
+        ? kAlwaysCompleteAnimation
+        : kAlwaysDismissedAnimation;
+    return FadeTransition(
+      opacity: enabled ? _fade : still,
+      child: ScaleTransition(
+        alignment: alignment,
+        scale: enabled ? _scale.drive(Tween(begin: 1 - depth, end: 1.0)) : kAlwaysCompleteAnimation,
+        child: child,
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _scale.dispose();
+    _fade.dispose();
+    super.dispose();
+  }
 }
 
 class DesktopSelect<T> extends StatefulWidget {
@@ -172,9 +245,10 @@ class _SelectMenuState<T> extends State<DesktopSelect<T>> {
                 visualDensity: VisualDensity.standard,
                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               ),
+              // isOpen stays true until the closing animation has finished.
               onPressed: !enabled
                   ? null
-                  : () => controller.isOpen ? controller.close() : controller.open(),
+                  : () => _open && controller.isOpen ? controller.close() : controller.open(),
               child: Row(
                 children: [
                   Expanded(
@@ -199,10 +273,10 @@ class _SelectMenuState<T> extends State<DesktopSelect<T>> {
                     ),
                   ),
                   SizedBox(width: compact ? 2 : 5),
-                  AnimatedRotation(
-                    turns: _open ? .5 : 0,
-                    duration: DesktopMotion.duration(context, DesktopMotion.content),
-                    curve: DesktopMotion.settle,
+                  _SpringMotion(
+                    target: _open && controller.isOpen ? 1 : 0,
+                    builder: (turn, _, icon) =>
+                        Transform.rotate(angle: math.pi * turn, child: icon),
                     child: Icon(
                       Icons.expand_more_rounded,
                       size: 18,
@@ -334,33 +408,55 @@ class MotionSelection extends StatelessWidget {
   final Widget child;
 
   @override
-  Widget build(BuildContext context) {
-    final enabled = DesktopMotion.enabled(context);
-    return Stack(
-      children: [
-        Positioned.fill(
-          child: AnimatedAlign(
-            key: ValueKey(enabled),
-            duration: enabled ? DesktopMotion.content : Duration.zero,
-            curve: DesktopMotion.settle,
-            alignment: AlignmentDirectional(2 * index / (count - 1) - 1, 0),
-            child: FractionallySizedBox(
-              widthFactor: 1 / count,
-              heightFactor: 1,
-              child: Padding(
-                padding: const EdgeInsets.all(1),
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: Theme.of(context).colorScheme.primary.withValues(alpha: .12),
-                    borderRadius: BorderRadius.circular(radius),
-                  ),
-                ),
+  Widget build(BuildContext context) => Stack(
+    children: [
+      Positioned.fill(
+        child: IgnorePointer(child: LayoutBuilder(builder: _indicator)),
+      ),
+      child,
+    ],
+  );
+
+  Widget _indicator(BuildContext context, BoxConstraints bounds) {
+    final width = bounds.maxWidth / count;
+    if (width == 0) return const SizedBox.shrink();
+    final rtl = Directionality.of(context) == TextDirection.rtl;
+    final limit = math.min(8.0, width * .08);
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: _SpringMotion(
+        key: ValueKey(count),
+        target: index.toDouble(),
+        builder: (position, velocity, highlight) {
+          // Let the trailing edge lag by a few pixels. At either end of the strip
+          // the leading edge stops and the highlight compresses, never spilling out.
+          final x = width * position;
+          final trail = (velocity * width * .003).clamp(-limit, limit);
+          final left = (x - math.max(0.0, trail)).clamp(0.0, bounds.maxWidth - width + limit);
+          final right = (x + width - math.min(0.0, trail)).clamp(width - limit, bounds.maxWidth);
+          return Transform.translate(
+            offset: Offset(rtl ? bounds.maxWidth - right : left, 0),
+            child: Transform.scale(
+              alignment: Alignment.centerLeft,
+              scaleX: (right - left) / width,
+              child: highlight,
+            ),
+          );
+        },
+        child: SizedBox(
+          width: width,
+          height: bounds.maxHeight,
+          child: Padding(
+            padding: const EdgeInsets.all(1),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.primary.withValues(alpha: .12),
+                borderRadius: BorderRadius.circular(radius),
               ),
             ),
           ),
         ),
-        child,
-      ],
+      ),
     );
   }
 }
@@ -411,80 +507,141 @@ class DesktopProgress extends StatefulWidget {
   State<DesktopProgress> createState() => _ProgressBarState();
 }
 
-class _ProgressBarState extends State<DesktopProgress> {
-  bool _sweeping = false;
-  int _reset = 0;
+class _ProgressBarState extends State<DesktopProgress> with TickerProviderStateMixin {
+  static final _damping = SpringDescription.withDurationAndBounce(duration: DesktopMotion.progress);
+  double get _target => (widget.percent / 100).clamp(0.0, 1.0);
+  // A muted ticker can finish a fill only after the tab becomes visible
+  // again, and would then launch a stale completion sweep.
+  bool get _animate => widget.animate && DesktopMotion.active(context);
+  late final _fill = AnimationController(vsync: this, value: _target);
+  late final _sweep = AnimationController(vsync: this, duration: DesktopMotion.sweep, value: 1);
+
+  void _snap() {
+    if (_fill.isAnimating || _fill.value != _target) _fill.value = _target;
+    if (_sweep.isAnimating || !_sweep.isCompleted) _sweep.value = 1;
+  }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!DesktopMotion.enabled(context)) {
-      _sweeping = false;
-      _reset++;
-    }
+    if (!_animate) _snap();
   }
 
   @override
   void didUpdateWidget(DesktopProgress oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.completion != oldWidget.completion) {
-      _sweeping = widget.completion != null && DesktopMotion.enabled(context);
+    if (!_animate || widget.percent < oldWidget.percent) {
+      _snap();
+      return;
     }
-    // Reset even if the pause and the last progress event share a frame.
-    if (widget.percent < oldWidget.percent || (!widget.animate && oldWidget.animate)) _reset++;
+    final changed = widget.completion != oldWidget.completion;
+    if (changed) _sweep.value = 1;
+    if (widget.percent > oldWidget.percent && _fill.value < _target) {
+      // Critical damping preserves the current velocity across bursts without
+      // bouncing past the reported value. Retargeting cancels the old future.
+      _fill
+          .animateWith(
+            SpringSimulation(
+              _damping,
+              _fill.value,
+              _target,
+              _fill.velocity,
+              tolerance: const Tolerance(distance: .0004, velocity: .02),
+              snapToEnd: true,
+            ),
+          )
+          .then((_) {
+            if (mounted && widget.completion != null && _target == 1) _sweep.forward(from: 0);
+          });
+    } else if (changed && widget.completion != null && _target == 1 && !_fill.isAnimating) {
+      _sweep.forward(from: 0);
+    }
+  }
+
+  @override
+  void dispose() {
+    _fill.dispose();
+    _sweep.dispose();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final color = widget.color ?? colors.primary;
-    const radius = BorderRadius.all(Radius.circular(5));
-    final fill = DecoratedBox(
-      decoration: BoxDecoration(
-        borderRadius: radius,
-        gradient: LinearGradient(
-          colors: [color, Color.lerp(color, colors.surfaceContainerLow, .19)!],
-        ),
-      ),
-    );
     return Semantics(
       value: '${widget.percent}%',
-      child: Container(
-        height: 7,
-        width: double.infinity,
-        decoration: BoxDecoration(
-          color: colors.onSurface.withValues(alpha: .085),
-          borderRadius: radius,
-        ),
-        child: AnimatedFractionallySizedBox(
-          key: ValueKey(_reset),
-          alignment: Alignment.centerLeft,
-          widthFactor: widget.percent / 100,
-          duration: widget.animate
-              ? DesktopMotion.duration(context, DesktopMotion.progress)
-              : Duration.zero,
-          curve: DesktopMotion.settle,
-          child: _sweeping
-              ? fx.Animate(
-                  key: ObjectKey(widget.completion),
-                  effects: const [
-                    fx.ShimmerEffect(
-                      duration: DesktopMotion.sweep,
-                      color: Color(0x66ffffff),
-                      size: .5,
-                      padding: 0,
-                    ),
-                  ],
-                  onComplete: (_) {
-                    if (mounted) setState(() => _sweeping = false);
-                  },
-                  child: fill,
-                )
-              : fill,
+      child: CustomPaint(
+        size: const Size(double.infinity, 7),
+        painter: _ProgressPaint(
+          _fill,
+          _sweep,
+          colors,
+          widget.color ?? colors.primary,
+          Directionality.of(context),
         ),
       ),
     );
   }
+}
+
+// Progress events only invalidate paint. The bar never resizes the row, and
+// neither the moving glint nor the completion sweep paints past its fill.
+class _ProgressPaint extends CustomPainter {
+  _ProgressPaint(this.fill, this.sweep, this.colors, this.color, this.direction)
+    : super(repaint: Listenable.merge([fill, sweep]));
+
+  final AnimationController fill, sweep;
+  final ColorScheme colors;
+  final Color color;
+  final TextDirection direction;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final paint = Paint()..color = colors.onSurface.withValues(alpha: .085);
+    final radius = Radius.circular(size.height / 2);
+    canvas.drawRRect(RRect.fromRectAndRadius(Offset.zero & size, radius), paint);
+    final width = fill.value * size.width;
+    if (width <= 0) return;
+    canvas.save();
+    if (direction == TextDirection.rtl) {
+      canvas.translate(size.width, 0);
+      canvas.scale(-1, 1);
+    }
+    final rect = Rect.fromLTWH(0, 0, width, size.height);
+    final bar = RRect.fromRectAndRadius(rect, radius);
+    paint
+      ..color = Colors.white
+      ..shader = LinearGradient(
+        colors: [color, Color.lerp(color, colors.surfaceContainerLow, .19)!],
+      ).createShader(rect);
+    canvas.drawRRect(bar, paint);
+    final speed = fill.velocity * size.width;
+    if (speed > 0 || sweep.isAnimating) {
+      final finishing = sweep.isAnimating;
+      final span = finishing ? width * .28 : math.min(38.0, width * .75);
+      final x = finishing ? (width + span * 2) * sweep.value - span : width - 3;
+      final alpha = finishing ? .42 : .46 * speed / (speed + 110);
+      paint.shader = LinearGradient(
+        colors: [
+          Colors.white.withValues(alpha: 0),
+          Colors.white.withValues(alpha: alpha),
+          Colors.white.withValues(alpha: 0),
+        ],
+        stops: finishing ? const [0, .5, 1] : const [0, .86, 1],
+      ).createShader(Rect.fromLTRB(x - span, 0, x + (finishing ? span : 3), size.height));
+      canvas.drawRRect(bar, paint);
+    }
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_ProgressPaint old) =>
+      colors != old.colors ||
+      color != old.color ||
+      direction != old.direction ||
+      fill != old.fill ||
+      sweep != old.sweep;
 }
 
 class DesktopEmpty extends StatelessWidget {
@@ -496,11 +653,9 @@ class DesktopEmpty extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final tint = colors.primary;
     return LayoutBuilder(
       builder: (context, constraints) {
-        final compact = constraints.maxHeight < 205;
-        final side = compact ? 46.0 : 66.0;
+        final side = (constraints.maxHeight * .28).clamp(46.0, 66.0);
         return Center(
           child: Padding(
             padding: const EdgeInsets.all(8),
@@ -509,54 +664,8 @@ class DesktopEmpty extends StatelessWidget {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  SizedBox.square(
-                    dimension: side,
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        Transform.rotate(
-                          angle: -.17,
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(side * .28),
-                              color: tint.withValues(alpha: .105),
-                            ),
-                          ),
-                        ),
-                        Transform.rotate(
-                          angle: .10,
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              gradient: LinearGradient(
-                                begin: Alignment.topLeft,
-                                end: Alignment.bottomRight,
-                                colors: [
-                                  colors.surfaceContainerLow,
-                                  Color.alphaBlend(
-                                    tint.withValues(alpha: .09),
-                                    colors.surfaceContainerLow,
-                                  ),
-                                ],
-                              ),
-                              border: Border.all(color: tint.withValues(alpha: .22)),
-                              borderRadius: BorderRadius.circular(side * .26),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: tint.withValues(alpha: .08),
-                                  offset: const Offset(0, 4),
-                                  blurRadius: 12,
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                        Center(
-                          child: MotionIcon(icon, color: tint, size: side * .55),
-                        ),
-                      ],
-                    ),
-                  ),
-                  SizedBox(height: compact ? 10 : 18),
+                  _EmptyArtwork(key: ValueKey(icon.name), icon: icon, side: side),
+                  SizedBox(height: side * .26),
                   Text(
                     title,
                     style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
@@ -574,6 +683,155 @@ class DesktopEmpty extends StatelessWidget {
       },
     );
   }
+}
+
+// Only the illustration moves. The caption and the mouse region keep their
+// layout even while the two cards fan out or the window changes size.
+class _EmptyArtwork extends StatefulWidget {
+  const _EmptyArtwork({super.key, required this.icon, required this.side});
+  final lucide.LucideAnimatedIconData icon;
+  final double side;
+
+  @override
+  State<_EmptyArtwork> createState() => _EmptyArtworkState();
+}
+
+class _EmptyArtworkState extends State<_EmptyArtwork> with SingleTickerProviderStateMixin {
+  late final _entrance = AnimationController(vsync: this, duration: DesktopMotion.sweep);
+  bool _hovered = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!DesktopMotion.active(context)) {
+      _entrance.value = 1;
+    } else if (_entrance.isDismissed) {
+      _entrance.forward();
+    }
+  }
+
+  @override
+  void dispose() {
+    _entrance.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final side = widget.side;
+    return RepaintBoundary(
+      child: MouseRegion(
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: _SpringMotion(
+          target: _hovered && DesktopMotion.enabled(context) ? 1 : 0,
+          builder: (hover, _, icon) => AnimatedBuilder(
+            animation: _entrance,
+            builder: (context, child) {
+              final open = DesktopMotion._land.transform(_entrance.value);
+              final spread = const Interval(
+                .14,
+                1,
+                curve: DesktopMotion._land,
+              ).transform(_entrance.value);
+              final lift = .08 * (1 - open) - .055 * hover;
+              return CustomPaint(
+                painter: _EmptyCards(colors, open, spread, hover, lift),
+                child: Transform.translate(
+                  offset: Offset(0, side * lift),
+                  transformHitTests: false,
+                  child: Transform.scale(
+                    scale: .78 + .22 * open + .04 * hover,
+                    transformHitTests: false,
+                    child: child,
+                  ),
+                ),
+              );
+            },
+            child: icon,
+          ),
+          child: SizedBox(
+            width: side * 2.4,
+            height: side,
+            child: Center(
+              child: MotionIcon(widget.icon, color: colors.primary, size: side * .55),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _EmptyCards extends CustomPainter {
+  const _EmptyCards(this.colors, this.open, this.spread, this.hover, this.lift);
+  final ColorScheme colors;
+  final double open, spread, hover, lift;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final tint = colors.primary;
+    final surface = colors.surfaceContainerLow;
+    final paint = Paint();
+    canvas.save();
+    canvas.translate(size.width / 2, size.height / 2);
+    canvas.scale(size.height / 64);
+    final reach = math.max(0.0, spread + hover * .23);
+    // Small ink details follow the cards a fraction later, then come to rest.
+    for (final sign in [-1, 1]) {
+      canvas.save();
+      canvas.scale(sign.toDouble());
+      canvas.translate(28 + 18 * reach, -15 * reach);
+      canvas.rotate(.55 * (1 - spread) + .25 * hover);
+      final radius = (sign == 1 ? 6.5 : 4.5) * reach;
+      final star = Path()..moveTo(0, -radius);
+      star.quadraticBezierTo(0, 0, radius, 0);
+      star.quadraticBezierTo(0, 0, 0, radius);
+      star.quadraticBezierTo(0, 0, -radius, 0);
+      star.quadraticBezierTo(0, 0, 0, -radius);
+      canvas.drawPath(star, paint..color = tint.withValues(alpha: .52));
+      canvas.restore();
+      canvas.drawCircle(
+        Offset(sign * (29 + 29 * reach), sign * 7 * reach),
+        2.3 * reach,
+        paint..color = tint.withValues(alpha: .28),
+      );
+    }
+
+    final card = RRect.fromRectAndRadius(
+      Rect.fromCenter(center: Offset.zero, width: 58, height: 58),
+      const Radius.circular(16),
+    );
+    canvas.save();
+    canvas.translate(-4 * open - 2 * hover, 1);
+    canvas.rotate(-.23 * open - .10 * hover);
+    canvas.drawRRect(card, paint..color = tint.withValues(alpha: .14));
+    canvas.restore();
+    canvas.translate(0, lift * 64);
+    canvas.rotate(.09 * open - .13 * hover);
+    canvas.scale(.86 + .14 * open);
+    canvas.drawShadow(Path()..addRRect(card), tint.withValues(alpha: .22), 3 + 2 * hover, false);
+    paint.shader = LinearGradient(
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+      colors: [surface, Color.alphaBlend(tint.withValues(alpha: .10), surface)],
+    ).createShader(card.outerRect);
+    canvas.drawRRect(card, paint..color = Colors.white);
+    canvas.drawRRect(
+      card,
+      paint
+        ..shader = null
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.2
+        ..color = tint.withValues(alpha: .26),
+    );
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_EmptyCards old) =>
+      colors != old.colors || open != old.open || hover != old.hover || spread != old.spread;
 }
 
 Future<T?> choice<T>(
